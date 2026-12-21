@@ -416,6 +416,32 @@ async function syncUploadRes(req, res, deviceId) {
   json(res, 200, { ok: true, serverStateEpoch: Date.now(), merged, mode: 'B' });
 }
 
+// Sync delete — remove records deleted on a device (tombstones pushed by app)
+async function syncDeleteRes(req, res) {
+  const data = await parseJson(req);
+  const shopCode = String(data.shopCode || '').trim().toUpperCase();
+  if (!shopCode) return json(res, 400, { error: 'shopCode required' });
+  let removed = 0;
+  if (isModeA()) {
+    try {
+      for (const id of (data.products || [])) {
+        const r = await dbQuery('DELETE FROM pos_products WHERE shop_code = $1 AND id = $2', [shopCode, id]);
+        removed += r.rowCount || 0;
+      }
+      for (const id of (data.expenses || [])) {
+        const r = await dbQuery('DELETE FROM pos_expenses WHERE shop_code = $1 AND id = $2', [shopCode, id]);
+        removed += r.rowCount || 0;
+      }
+      for (const id of (data.profiles || [])) {
+        const r = await dbQuery('DELETE FROM pos_profiles WHERE shop_code = $1 AND id = $2', [shopCode, id]);
+        removed += r.rowCount || 0;
+      }
+      return json(res, 200, { ok: true, removed, mode: 'A' });
+    } catch (e) { console.error('syncDelete Mode A error:', e.message); }
+  }
+  return json(res, 200, { ok: true, removed, mode: 'B' });
+}
+
 // Sync download — device activation state
 async function syncDownloadRes(res, deviceId, shopCode) {
   if (isModeA()) {
@@ -815,6 +841,7 @@ async function routeAsync(req, res) {
   if (path === '/api/sync/upload' && method === 'POST') return syncUploadRes(req, res, deviceId);
   if (path === '/api/sync/download' && method === 'GET') return syncDownloadRes(res, deviceId, parsed.searchParams.get('shopCode') || '');
   if (path === '/api/sync/pull' && method === 'GET') return syncPullRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase());
+  if (path === '/api/sync/delete' && method === 'POST') return syncDeleteRes(req, res);
   if (path === '/api/branches/lookup' && method === 'GET') return branchLookupRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase());
   if (path === '/api/branches/first' && method === 'POST') return branchFirstRes(req, res);
   if (path === '/api/backup/export') return backupExportRes(res);
