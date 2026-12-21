@@ -619,7 +619,11 @@ async function ownerDevicesRes(req, res) {
         `SELECT i.*, s.business_name, s.branch_name
          FROM installations i LEFT JOIN pos_shops s ON s.shop_code = i.shop_code
          ORDER BY i.last_seen_at DESC LIMIT 1000`);
-      const devices = r.rows.map(mapInstallationRow);
+      const devices = r.rows.map(row => {
+        const d = mapInstallationRow(row);
+        if (d.blocked) { d.mode = 'locked'; d.status = 'Blocked by system'; }
+        return d;
+      });
       return json(res, 200, { ok: true, devices, total: devices.length, mode: 'A' });
     } catch (e) { console.error('ownerDevices Mode A error:', e.message); }
   }
