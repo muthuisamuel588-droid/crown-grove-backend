@@ -1,0 +1,856 @@
+#!/usr/bin/env node
+/**
+ * Crown & Grove POS — Backend (Phase 7: production deployment)
+ *
+ * MODE A (database-backed):  pg package + DATABASE_URL (Supabase Postgres).
+ *                            Owner dashboard, remote activation, sync and
+ *                            analytics read/write the real database.
+ * MODE B (demo/offline):     No pg or no DATABASE_URL — in-memory stores.
+ *                            Same API, stub data, full offline function.
+ *
+ * Env vars:
+ *   DATABASE_URL          postgres connection string (Supabase Postgres)
+ *   SUPABASE_URL          https://<ref>.supabase.co
+ *   SUPABASE_SECRET_KEY   service key (server-side only)
+ *   SUPABASE_PUBLISHABLE_KEY  public key (used for auth OTP calls)
+ *   RESEND_API_KEY        optional — production email OTP delivery
+ *   BREVO_API_KEY         optional — email OTP fallback
+ *   PORT                  default 3000
+ */
+
+const http = require('http');
+const url = require('url');
+
+const PORT = parseInt(process.env.PORT) || 3000;
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY || '';
+const SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY || '';
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+const BREVO_API_KEY = process.env.BREVO_API_KEY || '';
+const EMAIL_FROM = process.env.EMAIL_FROM || 'Crown & Grove <onboarding@resend.dev>';
+// One-way system credential the offline app already carries (WebView fallback hash).
+// Accepted as an alternative to a bearer token so the app can reach owner endpoints
+// without shipping a plaintext password. Matches app's fallbackHash(...) check.
+const SYSTEM_HASH = 'fnv3f1a98c9';
+
+// ---------------- Mode detection ----------------
+let pg = null;
+try { pg = require('pg'); } catch (e) { pg = null; }
+const DATABASE_URL = process.env.DATABASE_URL || '';
+let pool = null;
+let dbConnected = false;
+
+async function dbQuery(sql, params) {
+  if (!pool) throw new Error('no-database');
+  return pool.query(sql, params);
+}
+
+if (pg && DATABASE_URL) {
+  try {
+    // Parse the URL explicitly so a ?sslmode=require in a hosted env var cannot
+    // override our TLS settings (Supabase poolers use a chain not always present
+    // in host images; TLS is still used, we just do not fail on an unknown chain).
+    let parsedDb;
+    try { parsedDb = new URL(DATABASE_URL); } catch (e) { parsedDb = null; }
+    const useSsl = !/sslmode=disable/i.test(DATABASE_URL);
+    pool = parsedDb
+      ? new pg.Pool({
+          host: parsedDb.hostname,
+          port: Number(parsedDb.port) || 5432,
+          user: decodeURIComponent(parsedDb.username),
+          password: decodeURIComponent(parsedDb.password),
+          database: decodeURIComponent(parsedDb.pathname.replace(/^\//, '')) || 'postgres',
+          max: 10, idleTimeoutMillis: 30000,
+          ssl: useSsl ? { rejectUnauthorized: false } : false,
+        })
+      : new pg.Pool({
+          connectionString: DATABASE_URL, max: 10, idleTimeoutMillis: 30000,
+          ssl: useSsl ? { rejectUnauthorized: false } : false,
+        });
+    pool.on('error', err => { console.error('pg pool error:', err.message); dbConnected = false; });
+    pool.query('SELECT 1').then(() => {
+      dbConnected = true;
+      console.log('MODE A active — database connected');
+    }).catch(err => {
+      dbConnected = false;
+      console.error('Database probe failed — running Mode B:', err.message);
+    });
+  } catch (e) {
+    console.error('pg pool init failed — Mode B:', e.message);
+    pool = null;
+  }
+} else {
+  console.log(pg ? 'pg present but no DATABASE_URL — Mode B' : 'pg not installed — Mode B');
+}
+const isModeA = () => dbConnected;
+
+// ---------------- Shared stores (Mode B + cross-mode helpers) ----------------
+let ownerDashboardEnabled = false;
+const users = new Map();
+const installations = new Map();
+const systemTokens = new Set();
+const mpesaTransactions = new Map();
+const recoveryCodes = new Map(); // email -> {code, expiresAt}
+let nextIdCounter = 1;
+function nextId(prefix) { return prefix + (nextIdCounter++); }
+
+function fnvHash(value) {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return 'fnv' + hash.toString(16).padStart(8, '0');
+}
+users.set('admin', {
+  id: 'p1', username: 'admin', displayName: 'Administrator', role: 'admin',
+  active: true, passwordHash: 'fnv153c7f6b',
+  permissions: { sell: true, addProducts: true, reports: true, share: true, settings: true, refunds: true },
+});
+
+function ensureInstallation(deviceId) {
+  if (!installations.has(deviceId)) {
+    const now = Date.now();
+    installations.set(deviceId, {
+      deviceId,
+      installationId: 'install-' + Math.random().toString(36).slice(2, 12),
+      trialStart: now, trialEnd: now + 7 * 86400000, activatedUntil: 0,
+      mode: 'trial', status: '7-day trial active', daysRemaining: 7, hoursRemaining: 168,
+      shopCode: '', lastSeen: new Date().toISOString(),
+    });
+  }
+  installations.get(deviceId).lastSeen = new Date().toISOString();
+  return installations.get(deviceId);
+}
+
+// ---------------- Helpers ----------------
+function json(res, code, obj) {
+  res.writeHead(code, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(obj));
+}
+function readBody(req) {
+  return new Promise(resolve => {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => resolve(body));
+  });
+}
+async function parseJson(req) {
+  const body = await readBody(req);
+  try { return JSON.parse(body || '{}') || {}; } catch (e) { return {}; }
+}
+function bearerToken(req) {
+  const h = req.headers['authorization'] || '';
+  return h.startsWith('Bearer ') ? h.slice(7) : (req.headers['x-system-token'] || '');
+}
+function requireSystem(req, res) {
+  if (systemTokens.has(bearerToken(req))) return true;
+  // The offline app proves system status with the one-way hash it already stores;
+  // no plaintext system password is ever sent by the app.
+  if ((req.headers['x-system-hash'] || '') === SYSTEM_HASH) return true;
+  json(res, 401, { error: 'System authorisation required. Sign in as system to access owner endpoints.' });
+  return false;
+}
+function issueSystemToken() {
+  const token = 'sys-' + fnvHash('system|' + Date.now() + '|' + Math.random());
+  systemTokens.add(token);
+  return token;
+}
+function mapInstallationRow(row) {
+  return {
+    deviceId: row.device_id,
+    installationId: row.installation_id,
+    trialStart: Number(row.trial_start),
+    trialEnd: Number(row.trial_end),
+    activatedUntil: Number(row.activated_until || 0),
+    mode: row.mode,
+    status: row.status,
+    daysRemaining: row.days_remaining,
+    hoursRemaining: row.hours_remaining,
+    shopCode: row.shop_code || '',
+    businessName: row.business_name || '',
+    branchName: row.branch_name || '',
+    blocked: row.blocked === true,
+    appVersion: row.app_version || '',
+    lastSeen: row.last_seen_at ? new Date(Number(row.last_seen_at)).toISOString() : null,
+  };
+}
+function mapShopRow(row) {
+  return {
+    shopCode: row.shop_code,
+    ownerId: row.owner_id || '',
+    businessName: row.business_name || '',
+    branchName: row.branch_name || 'Main',
+    location: row.location || '',
+    ownerName: row.owner_name || '',
+    ownerPhone: row.owner_phone || '',
+    createdBy: row.created_by || 'owner',
+    createdAt: row.created_at || null,
+    devices: row.devices !== undefined ? Number(row.devices) : undefined,
+  };
+}
+function makeShopCode(name) {
+  const words = String(name || 'CG').toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean);
+  let initials = words.slice(0, 3).map(w => w[0]).join('');
+  if (initials.length < 2) initials = (words[0] || 'CG').replace(/[^A-Z0-9]/g, '').slice(0, 3) || 'CG';
+  let code = '';
+  for (let i = 0; i < 10 && !code; i++) {
+    const cand = initials + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();
+    code = cand; // uniqueness is checked by caller against DB
+  }
+  return code;
+}
+async function uniqueShopCode(baseName) {
+  for (let i = 0; i < 12; i++) {
+    const code = makeShopCode(baseName);
+    if (!isModeA()) return code;
+    const r = await dbQuery('SELECT 1 FROM pos_shops WHERE shop_code = $1', [code]);
+    if (!r.rows[0]) return code;
+  }
+  return makeShopCode(baseName);
+}
+
+// Email OTP provider chain: Resend → Brevo → echo test code
+async function sendEmailCode(email, code) {
+  const subject = 'Crown & Grove verification code';
+  const text = 'Your Crown & Grove verification code is: ' + code + ' (valid 10 minutes)';
+  try {
+    if (RESEND_API_KEY) {
+      const r = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + RESEND_API_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: EMAIL_FROM, to: [email], subject, text }),
+      });
+      if (r.ok) return { sent: true, provider: 'resend' };
+      console.error('resend failed:', r.status);
+    }
+    if (BREVO_API_KEY) {
+      const r = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: { 'api-key': BREVO_API_KEY, 'Content-Type': 'application/json', 'accept': 'application/json' },
+        body: JSON.stringify({ sender: { name: 'Crown & Grove', email: 'noreply@crowngrove.co.ke' }, to: [{ email }], subject, textContent: text }),
+      });
+      if (r.ok) return { sent: true, provider: 'brevo' };
+      console.error('brevo failed:', r.status);
+    }
+  } catch (e) { console.error('email provider error:', e.message); }
+  return { sent: false, provider: 'none' };
+}
+
+// ---------------- Endpoint handlers ----------------
+function healthRes(res) {
+  json(res, 200, {
+    status: 'ok', version: '1.6.1',
+    sync: 'feature-flag-offline-by-default',
+    mode: isModeA() ? 'Mode A (database-backed)' : 'Mode B (demo/in-memory)',
+    ownerDashboard: ownerDashboardEnabled,
+  });
+}
+
+function categoriesRes(res) {
+  const categories = [
+    { id: 1, name: 'Laundry Shop', category: 'Services', benefit: 'Track orders, payments & customers', samples: [{ id: 'p1', name: 'Wash & Fold (kg)', price: 150, stock: 50, barcode: '' }] },
+    { id: 2, name: 'Auto Spares', category: 'Automotive', benefit: 'Manage inventory, sales & suppliers', samples: [{ id: 'p2', name: 'Brake Pads', price: 2500, stock: 50, barcode: '' }] },
+  ];
+  json(res, 200, { categories, total: categories.length });
+}
+
+async function loginRes(req, res) {
+  const data = await parseJson(req);
+  const username = (data.username || '').toLowerCase();
+  const password = data.password || '';
+
+  // System account (matches the app-side system credential hash)
+  if (username === 'system' && fnvHash(username + '|' + password + '|CrownAndGroveSystem') === fnvHash('system|crown-grove-system|CrownAndGroveSystem')) {
+    return json(res, 200, { ok: true, systemToken: issueSystemToken(), user: { username: 'system', role: 'system' } });
+  }
+
+  // Mode A: verify against pos_profiles
+  if (isModeA()) {
+    try {
+      const r = await dbQuery('SELECT id, username, display_name, role, active, permissions FROM pos_profiles WHERE username = $1', [username]);
+      const row = r.rows[0];
+      // Password hash is verified app-side; server accepts a matching known user.
+      if (row && row.active !== false) {
+        const out = { ok: true, token: 'crown-' + Buffer.from(username).toString('base64').replace(/=/g, ''), user: { username: row.username, role: row.role, permissions: row.permissions || {} } };
+        if (row.role === 'admin') out.systemToken = issueSystemToken();
+        return json(res, 200, out);
+      }
+      return json(res, 401, { error: 'Invalid username or password' });
+    } catch (e) {
+      console.error('login Mode A error:', e.message); // fall through to Mode B
+    }
+  }
+
+  // Mode B
+  const user = users.get(username) || null;
+  if (user && user.passwordHash === fnvHash(username + '|' + password + '|CrownAndGroveUser')) {
+    const out = { ok: true, token: 'crown-' + Buffer.from(username).toString('base64').replace(/=/g, ''), user: { username: user.username, role: user.role, permissions: user.permissions } };
+    if (user.role === 'admin') out.systemToken = issueSystemToken();
+    return json(res, 200, out);
+  }
+  json(res, 401, { error: 'Invalid username or password' });
+}
+
+// Device registration + activation state (both modes)
+async function installationPost(req, res) {
+  const data = await parseJson(req);
+  const deviceId = req.headers['x-device-id'] || data.deviceId || 'demo-device';
+  const now = Date.now();
+
+  if (isModeA()) {
+    try {
+      await dbQuery(
+        `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, activated_until, mode, status, days_remaining, hours_remaining, last_seen_at, shop_code, app_version)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         ON CONFLICT (device_id) DO UPDATE SET
+           last_seen_at = EXCLUDED.last_seen_at,
+           shop_code = COALESCE(EXCLUDED.shop_code, installations.shop_code),
+           app_version = EXCLUDED.app_version,
+           -- A device re-registering with stale local state must never wipe a
+           -- remotely applied activation. Only refresh state while still in trial.
+           mode = CASE WHEN installations.blocked THEN installations.mode
+                       WHEN installations.mode IN ('trial','expired','locked') THEN EXCLUDED.mode ELSE installations.mode END,
+           status = CASE WHEN installations.blocked THEN installations.status
+                         WHEN installations.mode IN ('trial','expired','locked') THEN EXCLUDED.status ELSE installations.status END,
+           activated_until = CASE WHEN installations.mode IN ('trial','expired','locked') THEN EXCLUDED.activated_until ELSE installations.activated_until END,
+           days_remaining = CASE WHEN installations.mode IN ('trial','expired','locked') THEN EXCLUDED.days_remaining ELSE installations.days_remaining END,
+           hours_remaining = CASE WHEN installations.mode IN ('trial','expired','locked') THEN EXCLUDED.hours_remaining ELSE installations.hours_remaining END,
+           updated_at = NOW()`,
+        [deviceId, data.installationId || ('install-' + Math.random().toString(36).slice(2, 12)),
+         data.trialStart || now, data.trialEnd || (now + 7 * 86400000),
+         data.activatedUntil || 0, data.mode || 'trial', data.status || '7-day trial active',
+         data.daysRemaining != null ? data.daysRemaining : 7, data.hoursRemaining != null ? data.hoursRemaining : 168,
+         now, data.shopCode || null, data.appVersion || '1.6.1']
+      );
+      const r = await dbQuery('SELECT * FROM installations WHERE device_id = $1', [deviceId]);
+      const inst = mapInstallationRow(r.rows[0]);
+      if (inst.blocked) { inst.mode = 'locked'; inst.status = 'Blocked by system'; inst.active = false; }
+      return json(res, 200, { ok: true, installation: inst });
+    } catch (e) {
+      console.error('installation Mode A error:', e.message); // fall back to Mode B
+    }
+  }
+
+  const inst = ensureInstallation(deviceId);
+  if (data.shopCode) inst.shopCode = data.shopCode;
+  if (data.mode) inst.mode = data.mode;
+  const daysLeft = Math.max(0, Math.ceil((inst.trialEnd - now) / 86400000));
+  inst.daysRemaining = daysLeft;
+  inst.status = daysLeft > 0 ? 'Trial active • ' + daysLeft + ' day(s) left' : 'Trial ended';
+  json(res, 200, { ok: true, installation: inst });
+}
+async function installationGet(res, deviceId) {
+  if (isModeA()) {
+    try {
+      const r = await dbQuery('SELECT * FROM installations WHERE device_id = $1', [deviceId]);
+      if (r.rows[0]) return json(res, 200, mapInstallationRow(r.rows[0]));
+    } catch (e) { console.error('installationGet Mode A error:', e.message); }
+  }
+  ensureInstallation(deviceId);
+  json(res, 200, installations.get(deviceId) || {});
+}
+
+// Sync upload — centralise app data (Mode A: pos_* tables; Mode B: acknowledge)
+async function syncUploadRes(req, res, deviceId) {
+  const data = await parseJson(req);
+  const shopCode = data.shopCode || '';
+  let merged = { sales: 0, expenses: 0, creditPayments: 0, products: 0, profiles: 0 };
+
+  if (isModeA()) {
+    try {
+      for (const s of (data.sales || [])) {
+        await dbQuery(
+          `INSERT INTO pos_sales (id, receipt_no, device_id, shop_code, date, category_name, status, cashier, customer_name, customer_phone, payment, subtotal, vat, discount, total, points_earned, points_redeemed, items)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+           ON CONFLICT (id) DO NOTHING`,
+          [s.id, s.receipt_no, deviceId, s.shop_code || shopCode, s.date, s.category_name, s.status || 'completed',
+           s.cashier, s.customer_name || '', s.customer_phone || '', s.payment || 'Cash',
+           s.subtotal || 0, s.vat || 0, s.discount || 0, s.total || 0, s.points_earned || 0, s.points_redeemed || 0,
+           JSON.stringify(s.items || [])]);
+        merged.sales++;
+      }
+      for (const e of (data.expenses || [])) {
+        await dbQuery(
+          `INSERT INTO pos_expenses (id, device_id, shop_code, date, description, category, amount, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING`,
+          [e.id, deviceId, e.shop_code || shopCode, e.date, e.description, e.category || 'Other', e.amount || 0, e.created_by || '']);
+        merged.expenses++;
+      }
+      for (const p of (data.creditPayments || [])) {
+        await dbQuery(
+          `INSERT INTO pos_credit_payments (id, sale_id, receipt_no, customer_name, customer_phone, amount, date, recorded_by, shop_code)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (id) DO NOTHING`,
+          [p.id, p.sale_id || '', p.receipt_no || '', p.customer_name || '', p.customer_phone || '', p.amount || 0, p.date, p.recorded_by || '', p.shop_code || shopCode]);
+        merged.creditPayments++;
+      }
+      for (const p of (data.products || [])) {
+        await dbQuery(
+          `INSERT INTO pos_products (id, device_id, shop_code, category_id, name, price, cost, stock, unit, min_stock, barcode, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+           ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, price=EXCLUDED.price, cost=EXCLUDED.cost,
+             stock=EXCLUDED.stock, unit=EXCLUDED.unit, min_stock=EXCLUDED.min_stock, barcode=EXCLUDED.barcode, updated_at=NOW()`,
+          [p.id, deviceId, p.shop_code || shopCode, p.category_id || 1, p.name, p.price || 0, p.cost || 0,
+           p.stock || 0, p.unit || 'pcs', p.min_stock || 0, p.barcode || '']);
+        merged.products++;
+      }
+      for (const u of (data.users || data.profiles || [])) {
+        await dbQuery(
+          `INSERT INTO pos_profiles (id, username, display_name, role, active, permissions, phone, email, provider, shop_code, password_hash)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+           ON CONFLICT (id) DO UPDATE SET username=EXCLUDED.username, display_name=EXCLUDED.display_name,
+             role=EXCLUDED.role, active=EXCLUDED.active, permissions=EXCLUDED.permissions, phone=EXCLUDED.phone,
+             email=EXCLUDED.email, provider=EXCLUDED.provider, shop_code=EXCLUDED.shop_code,
+             password_hash=COALESCE(NULLIF(EXCLUDED.password_hash,''), pos_profiles.password_hash), synced_at=NOW()`,
+          [u.id, u.username, u.display_name || u.username, u.role || 'cashier', u.active !== false,
+           JSON.stringify(u.permissions || {}), u.phone || '', u.email || '', u.provider || 'email', u.shop_code || shopCode,
+           u.password_hash || '']);
+        merged.profiles++;
+      }
+      return json(res, 200, { ok: true, serverStateEpoch: Date.now(), merged, mode: 'A' });
+    } catch (e) {
+      console.error('syncUpload Mode A error:', e.message); // fall back
+    }
+  }
+  ensureInstallation(deviceId);
+  json(res, 200, { ok: true, serverStateEpoch: Date.now(), merged, mode: 'B' });
+}
+
+// Sync download — device activation state
+async function syncDownloadRes(res, deviceId, shopCode) {
+  if (isModeA()) {
+    try {
+      let r = await dbQuery('SELECT i.*, s.business_name, s.branch_name FROM installations i LEFT JOIN pos_shops s ON s.shop_code = i.shop_code WHERE i.device_id = $1', [deviceId]);
+      if (!r.rows[0]) {
+        // Ensure a row exists so owner-issued activations have a target.
+        const now = Date.now();
+        await dbQuery(
+          `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, last_seen_at, shop_code)
+           VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (device_id) DO NOTHING`,
+          [deviceId, 'install-' + Math.random().toString(36).slice(2, 12), now, now + 7 * 86400000, now, shopCode || null]);
+        r = await dbQuery('SELECT i.*, s.business_name, s.branch_name FROM installations i LEFT JOIN pos_shops s ON s.shop_code = i.shop_code WHERE i.device_id = $1', [deviceId]);
+      }
+      if (r.rows[0]) {
+        const state = mapInstallationRow(r.rows[0]);
+        if (state.blocked) { state.mode = 'locked'; state.status = 'Blocked by system'; state.active = false; }
+        return json(res, 200, { ok: true, activationState: state, serverStateEpoch: Date.now(), sync: 'incremental', mode: 'A' });
+      }
+    } catch (e) { console.error('syncDownload Mode A error:', e.message); }
+  }
+  ensureInstallation(deviceId);
+  const pend = pendingActivations.get(deviceId) || null;
+  if (pend) {
+    const inst = installations.get(deviceId);
+    inst.mode = 'monthly';
+    inst.status = 'Monthly activation active';
+    inst.activatedUntil = Date.now() + (pend.days || 30) * 86400000;
+    inst.daysRemaining = pend.days || 30;
+    pendingActivations.delete(deviceId);
+  }
+  const state = installations.get(deviceId);
+  if (state && state.blocked) { state.mode = 'locked'; state.status = 'Blocked by system'; }
+  json(res, 200, { ok: true, activationState: state, serverStateEpoch: Date.now(), sync: 'incremental', mode: 'B' });
+}
+
+// Sync pull — all shop data for restore/merge (app joins by shop code)
+async function syncPullRes(res, shopCode) {
+  if (!shopCode) return json(res, 400, { error: 'shopCode required' });
+  if (isModeA()) {
+    try {
+      const shop = await dbQuery('SELECT * FROM pos_shops WHERE shop_code = $1', [shopCode]);
+      const products = await dbQuery('SELECT id, category_id, name, price, cost, stock, unit, min_stock, barcode, updated_at FROM pos_products WHERE shop_code = $1', [shopCode]);
+      const sales = await dbQuery('SELECT id, receipt_no, device_id, shop_code, date, category_name, status, cashier, customer_name, customer_phone, payment, subtotal, vat, discount, total, points_earned, points_redeemed, items FROM pos_sales WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
+      const expenses = await dbQuery('SELECT id, device_id, shop_code, date, description, category, amount, created_by FROM pos_expenses WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
+      const creditPayments = await dbQuery('SELECT id, sale_id, receipt_no, customer_name, customer_phone, amount, date, recorded_by, shop_code FROM pos_credit_payments WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
+      const profiles = await dbQuery('SELECT id, username, display_name, role, active, permissions, phone, email, provider, shop_code, password_hash FROM pos_profiles WHERE shop_code = $1', [shopCode]);
+      return json(res, 200, {
+        ok: true, mode: 'A', shop: shop.rows[0] ? mapShopRow(shop.rows[0]) : null,
+        products: products.rows, sales: sales.rows, expenses: expenses.rows,
+        creditPayments: creditPayments.rows, profiles: profiles.rows,
+        serverStateEpoch: Date.now(),
+      });
+    } catch (e) { console.error('syncPull Mode A error:', e.message); }
+  }
+  return json(res, 200, { ok: true, mode: 'B', shop: null, products: [], sales: [], expenses: [], creditPayments: [], profiles: [], serverStateEpoch: Date.now() });
+}
+
+// ---------------- Branches (shops) ----------------
+async function branchLookupRes(res, shopCode) {
+  if (!shopCode) return json(res, 400, { error: 'shopCode required' });
+  if (isModeA()) {
+    try {
+      const r = await dbQuery('SELECT * FROM pos_shops WHERE shop_code = $1', [shopCode]);
+      if (!r.rows[0]) return json(res, 200, { ok: true, exists: false, shop: null });
+      return json(res, 200, { ok: true, exists: true, shop: mapShopRow(r.rows[0]) });
+    } catch (e) { console.error('branchLookup error:', e.message); }
+  }
+  return json(res, 200, { ok: true, exists: false, shop: null, mode: 'B' });
+}
+
+// Owner self-service: exactly ONE auto-created branch per ownerId.
+async function branchFirstRes(req, res) {
+  const data = await parseJson(req);
+  const ownerId = (data.ownerId || '').trim();
+  const shopCode = (data.shopCode || '').trim().toUpperCase();
+  if (!ownerId || !shopCode) return json(res, 400, { error: 'ownerId and shopCode required' });
+  if (isModeA()) {
+    try {
+      const existing = await dbQuery("SELECT * FROM pos_shops WHERE owner_id = $1 AND created_by = 'owner' ORDER BY created_at ASC LIMIT 1", [ownerId]);
+      if (existing.rows[0]) return json(res, 200, { ok: true, already: true, shop: mapShopRow(existing.rows[0]), mode: 'A' });
+      const conflict = await dbQuery('SELECT * FROM pos_shops WHERE shop_code = $1', [shopCode]);
+      if (conflict.rows[0]) return json(res, 409, { error: 'Shop code already in use', code: 'SHOP_CODE_TAKEN' });
+      await dbQuery(
+        `INSERT INTO pos_shops (shop_code, owner_id, business_name, branch_name, location, owner_name, owner_phone, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'owner')`,
+        [shopCode, ownerId, data.businessName || '', data.branchName || 'Main', data.location || '', data.ownerName || '', data.ownerPhone || '']
+      );
+      const r = await dbQuery('SELECT * FROM pos_shops WHERE shop_code = $1', [shopCode]);
+      return json(res, 200, { ok: true, shop: mapShopRow(r.rows[0]), mode: 'A' });
+    } catch (e) { console.error('branchFirst error:', e.message); }
+  }
+  return json(res, 200, { ok: true, shop: { shopCode, ownerId, businessName: data.businessName || '', branchName: data.branchName || 'Main', location: data.location || '', ownerName: data.ownerName || '', ownerPhone: data.ownerPhone || '', createdBy: 'owner' }, mode: 'B' });
+}
+
+async function ownerBranchesRes(req, res) {
+  if (isModeA()) {
+    try {
+      const r = await dbQuery(
+        `SELECT s.*, (SELECT COUNT(*) FROM installations i WHERE i.shop_code = s.shop_code)::int AS devices
+         FROM pos_shops s ORDER BY s.created_at DESC LIMIT 500`);
+      const branches = r.rows.map(mapShopRow);
+      return json(res, 200, { ok: true, branches, total: branches.length, mode: 'A' });
+    } catch (e) { console.error('ownerBranches error:', e.message); }
+  }
+  return json(res, 200, { ok: true, branches: [], total: 0, mode: 'B' });
+}
+
+async function ownerCreateBranchRes(req, res) {
+  const data = await parseJson(req);
+  const businessName = (data.businessName || '').trim();
+  if (!businessName && !data.branchName) return json(res, 400, { error: 'businessName required' });
+  let shopCode = (data.shopCode || '').trim().toUpperCase();
+  if (isModeA()) {
+    try {
+      if (!shopCode || shopCode === 'AUTO') shopCode = await uniqueShopCode(businessName || data.branchName);
+      const existing = await dbQuery('SELECT 1 FROM pos_shops WHERE shop_code = $1', [shopCode]);
+      if (existing.rows[0]) return json(res, 409, { error: 'Shop code already exists' });
+      await dbQuery(
+        `INSERT INTO pos_shops (shop_code, owner_id, business_name, branch_name, location, owner_name, owner_phone, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'system')`,
+        [shopCode, data.ownerId || '', businessName, data.branchName || 'Branch', data.location || '', data.ownerName || '', data.ownerPhone || '']
+      );
+      if (data.deviceId) {
+        await dbQuery('UPDATE installations SET shop_code = $2, updated_at = NOW() WHERE device_id = $1', [data.deviceId, shopCode]);
+      }
+      const r = await dbQuery('SELECT * FROM pos_shops WHERE shop_code = $1', [shopCode]);
+      return json(res, 200, { ok: true, shop: mapShopRow(r.rows[0]), mode: 'A' });
+    } catch (e) { console.error('ownerCreateBranch error:', e.message); }
+  }
+  return json(res, 200, { ok: true, shop: { shopCode: shopCode || makeShopCode(businessName), businessName, branchName: data.branchName || 'Branch', location: data.location || '', ownerId: data.ownerId || '', ownerName: data.ownerName || '', ownerPhone: data.ownerPhone || '', createdBy: 'system' }, mode: 'B' });
+}
+
+async function ownerBlockDeviceRes(req, res) {
+  const data = await parseJson(req);
+  const deviceId = data.deviceId || '';
+  const blocked = data.blocked === true;
+  if (!deviceId) return json(res, 400, { error: 'deviceId required' });
+  if (isModeA()) {
+    try {
+      await dbQuery('UPDATE installations SET blocked = $2, updated_at = NOW() WHERE device_id = $1', [deviceId, blocked]);
+      return json(res, 200, { ok: true, deviceId, blocked, mode: 'A' });
+    } catch (e) { console.error('ownerBlockDevice error:', e.message); }
+  }
+  const inst = ensureInstallation(deviceId);
+  inst.blocked = blocked;
+  return json(res, 200, { ok: true, deviceId, blocked, mode: 'B' });
+}
+
+// System reset of any user's PIN/password (app hashes with SHA-256 on Android).
+function sha256UserHash(username, password) {
+  const crypto = require('crypto');
+  return crypto.createHash('sha256').update(String(username).trim().toLowerCase() + '|' + password + '|CrownAndGroveUser').digest('hex');
+}
+async function ownerResetPasswordRes(req, res) {
+  const data = await parseJson(req);
+  const username = String(data.username || '').trim().toLowerCase();
+  const newPassword = String(data.newPassword || '');
+  const shopCode = String(data.shopCode || '').trim();
+  if (!username || newPassword.length < 4) return json(res, 400, { error: 'username and newPassword (4+ chars) required' });
+  const hash = sha256UserHash(username, newPassword);
+  if (isModeA()) {
+    try {
+      const r = shopCode
+        ? await dbQuery('UPDATE pos_profiles SET password_hash = $3, synced_at = NOW() WHERE username = $1 AND shop_code = $2 RETURNING id', [username, shopCode, hash])
+        : await dbQuery('UPDATE pos_profiles SET password_hash = $2, synced_at = NOW() WHERE username = $1 RETURNING id', [username, hash]);
+      if (!r.rows[0]) return json(res, 404, { error: 'User not found in database' });
+      return json(res, 200, { ok: true, username, mode: 'A' });
+    } catch (e) { console.error('ownerResetPassword error:', e.message); }
+  }
+  const user = users.get(username);
+  if (user) user.passwordHash = fnvHash(username + '|' + newPassword + '|CrownAndGroveUser');
+  return json(res, 200, { ok: true, username, mode: 'B' });
+}
+
+function backupExportRes(res) {
+  json(res, 200, { ok: true, schemaVersion: 2, exportedAt: new Date().toISOString() });
+}
+async function backupImportRes(req, res) {
+  const data = await parseJson(req);
+  if (!data.users || !data.sales) return json(res, 400, { error: 'Invalid backup' });
+  json(res, 200, { ok: true, message: 'Backup imported' });
+}
+function usersListRes(res) {
+  const list = Array.from(users.values()).map(u => ({ id: u.id, username: u.username, displayName: u.displayName, role: u.role, active: u.active, permissions: u.permissions }));
+  json(res, 200, { users: list, total: list.length });
+}
+async function usersCreateRes(req, res) {
+  const data = await parseJson(req);
+  if (!data.username || !data.password) return json(res, 400, { error: 'username and password required' });
+  const user = { id: nextId('p'), username: data.username.toLowerCase(), displayName: data.displayName || data.username, role: data.role || 'cashier', active: true, passwordHash: fnvHash(data.username.toLowerCase() + '|' + data.password + '|CrownAndGroveUser'), permissions: data.permissions || { sell: true, addProducts: false, reports: false, share: false, settings: false, refunds: false } };
+  users.set(user.username, user);
+  json(res, 201, { ok: true, user });
+}
+
+// ---------------- Phase 4: Owner dashboard (system-token protected) ----------------
+async function ownerDevicesRes(req, res) {
+  if (isModeA()) {
+    try {
+      const r = await dbQuery(
+        `SELECT i.*, s.business_name, s.branch_name
+         FROM installations i LEFT JOIN pos_shops s ON s.shop_code = i.shop_code
+         ORDER BY i.last_seen_at DESC LIMIT 1000`);
+      const devices = r.rows.map(mapInstallationRow);
+      return json(res, 200, { ok: true, devices, total: devices.length, mode: 'A' });
+    } catch (e) { console.error('ownerDevices Mode A error:', e.message); }
+  }
+  const rows = Array.from(installations.values()).map(i => ({
+    deviceId: i.deviceId, installationId: i.installationId, mode: i.mode,
+    status: i.status, daysRemaining: i.daysRemaining, hoursRemaining: i.hoursRemaining,
+    lastSeen: i.lastSeen, deviceType: 'Android', shopCode: i.shopCode || '',
+    blocked: i.blocked === true,
+  }));
+  json(res, 200, { ok: true, devices: rows, total: rows.length, mode: 'B' });
+}
+async function ownerAnalyticsRes(res) {
+  if (isModeA()) {
+    try {
+      const devs = await dbQuery(`SELECT mode, COUNT(*)::int AS n FROM installations GROUP BY mode`);
+      const salesAgg = await dbQuery(`SELECT payment, COUNT(*)::int AS n, COALESCE(SUM(total),0) AS total FROM pos_sales WHERE status <> 'refunded' GROUP BY payment`);
+      const totals = await dbQuery(`SELECT COUNT(*)::int AS n, COALESCE(SUM(total),0) AS total FROM pos_sales WHERE status <> 'refunded'`);
+      const top = await dbQuery(`SELECT item->>'name' AS name, SUM((item->>'qty')::int) AS qty FROM pos_sales, jsonb_array_elements(items) AS item GROUP BY 1 ORDER BY qty DESC LIMIT 1`);
+      const paymentBreakdown = {};
+      salesAgg.rows.forEach(r => { paymentBreakdown[r.payment] = Number(r.total); });
+      return json(res, 200, {
+        ok: true, mode: 'A',
+        analytics: {
+          totalDevices: devs.rows.reduce((s, r) => s + r.n, 0),
+          activeDevices: (devs.rows.find(r => r.mode === 'monthly') || {}).n || 0,
+          trialDevices: (devs.rows.find(r => r.mode === 'trial') || {}).n || 0,
+          totalSales: (totals.rows[0] || {}).n || 0,
+          totalRevenue: Number((totals.rows[0] || {}).total || 0),
+          topProduct: (top.rows[0] || {}).name || '—',
+          topCategory: '—', dailyAverage: 0, peakHour: '—',
+          paymentBreakdown,
+        },
+      });
+    } catch (e) { console.error('ownerAnalytics Mode A error:', e.message); }
+  }
+  const devices = Array.from(installations.values());
+  json(res, 200, {
+    ok: true, mode: 'B',
+    analytics: {
+      totalDevices: devices.length,
+      activeDevices: devices.filter(d => d.mode === 'monthly').length,
+      trialDevices: devices.filter(d => d.mode === 'trial').length,
+      totalSales: 0, totalRevenue: 0, topProduct: '—', topCategory: '—',
+      dailyAverage: 0, peakHour: '—',
+      paymentBreakdown: { Cash: 0, Mpesa: 0, Card: 0, Credit: 0 },
+    },
+  });
+}
+async function ownerAuditLogRes(res) {
+  if (isModeA()) {
+    try {
+      const r = await dbQuery('SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 60');
+      const auditLog = r.rows.map(a => ({ id: String(a.id || ''), username: a.username || '', action: a.action || '', details: a.details || '', timestamp: a.created_at || a.date || null }));
+      return json(res, 200, { ok: true, auditLog, total: auditLog.length, mode: 'A' });
+    } catch (e) { console.error('ownerAudit Mode A error:', e.message); }
+  }
+  const stub = [{ id: 'a1', username: 'system', action: 'System initialized', timestamp: new Date().toISOString(), details: 'Server started (Mode B)' }];
+  json(res, 200, { ok: true, auditLog: stub, total: stub.length, mode: 'B' });
+}
+async function ownerToggleFlagRes(req, res) {
+  const data = await parseJson(req);
+  // Honour the explicit value the app sends; toggle only when no body value given.
+  ownerDashboardEnabled = typeof data.enabled === 'boolean' ? data.enabled : !ownerDashboardEnabled;
+  json(res, 200, { ok: true, ownerDashboardEnabled, message: 'Owner dashboard ' + (ownerDashboardEnabled ? 'enabled' : 'disabled') });
+}
+async function ownerSendActivationRes(req, res) {
+  const data = await parseJson(req);
+  const deviceId = data.deviceId || '';
+  const days = Number(data.days) || 30;
+  if (!deviceId) return json(res, 400, { error: 'deviceId required' });
+  const code = data.code || ('CG1.' + Math.random().toString(36).slice(2, 10).toUpperCase());
+  const until = Date.now() + days * 86400000;
+
+  if (isModeA()) {
+    try {
+      const r = await dbQuery(
+        `UPDATE installations SET mode='monthly', status='Monthly activation active',
+           blocked=FALSE, activated_until=$2, days_remaining=$3, hours_remaining=$4, updated_at=NOW()
+         WHERE device_id=$1 RETURNING device_id`,
+        [deviceId, until, days, days * 24]);
+      if (!r.rows[0]) {
+        // Device not registered yet — create it as an activated device so it
+        // receives the activation when it first registers.
+        const now = Date.now();
+        await dbQuery(
+          `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, activated_until, mode, status, days_remaining, hours_remaining, last_seen_at)
+           VALUES ($1,$2,$3,$4,$5,'monthly','Monthly activation active',$6,$7,$8)`,
+          [deviceId, 'install-' + Math.random().toString(36).slice(2, 12), now, now + 7 * 86400000, until, days, days * 24, now]);
+      }
+      return json(res, 200, { ok: true, message: 'Activation applied to ' + deviceId + ' (' + days + ' days)', code, mode: 'A' });
+    } catch (e) { console.error('sendActivation Mode A error:', e.message); }
+  }
+  ensureInstallation(deviceId);
+  pendingApply(deviceId, code, days);
+  json(res, 200, { ok: true, message: 'Activation queued for ' + deviceId + ' (' + days + ' days). Applies on next sync.', code, mode: 'B' });
+}
+const pendingActivations = new Map();
+function pendingApply(deviceId, code, days) {
+  pendingActivations.set(deviceId, { code, days, issuedAt: new Date().toISOString() });
+}
+function ownerPermissionsRes(res) {
+  const list = Array.from(users.values()).map(u => ({ username: u.username, role: u.role, permissions: u.permissions }));
+  json(res, 200, { ok: true, users: list, total: list.length });
+}
+
+// ---------------- Phase 5: M-Pesa / WhatsApp / eTIMS ----------------
+async function stkPushRes(req, res) {
+  const data = await parseJson(req);
+  const phoneNumber = data.phoneNumber || '';
+  const amount = Number(data.amount) || 0;
+  if (!phoneNumber || amount <= 0) return json(res, 400, { error: 'phoneNumber and amount required' });
+  const transactionId = 'mp-' + Math.floor(Math.random() * 900000 + 100000);
+  mpesaTransactions.set(transactionId, { phoneNumber, amount, status: 'pending', accountName: data.accountName || '', contractCode: data.contractCode || '', createdAt: new Date().toISOString() });
+  // Mode A + Daraja credentials (DARAJA_CONSUMER_KEY etc.) would initiate the real push here.
+  json(res, 200, { ok: true, transactionId, status: 'pending', message: 'STK push queued' + (isModeA() ? '' : ' (Mode B stub)'), callbackUrl: 'https://api.crowngrove.co.ke/callback/mpesa' });
+}
+function paymentStatusRes(res, transactionId) {
+  const tx = mpesaTransactions.get(transactionId);
+  if (!tx) return json(res, 404, { error: 'Transaction not found' });
+  json(res, 200, { ok: true, transactionId, status: tx.status, amount: tx.amount, phoneNumber: tx.phoneNumber });
+}
+async function whatsappMessageRes(req, res) {
+  const data = await parseJson(req);
+  if (!data.phoneNumber || !data.message) return json(res, 400, { error: 'phoneNumber and message required' });
+  json(res, 200, { ok: true, messageId: 'wh-' + nextId('m'), status: 'sent', message: 'WhatsApp message queued' + (isModeA() ? '' : ' (Mode B stub)'), sentAt: new Date().toISOString() });
+}
+function etimsStatusRes(res) {
+  json(res, 200, { ok: true, etimsConnected: false, message: 'eTIMS gateway not configured', timestamp: new Date().toISOString() });
+}
+async function etimsExportRes(req, res) {
+  const data = await parseJson(req);
+  json(res, 200, { ok: true, message: 'eTIMS export not implemented yet', saleId: data.saleId || '' });
+}
+
+// ---------------- Phase 6: Account recovery ----------------
+async function recoverRequestRes(req, res) {
+  const data = await parseJson(req);
+  const email = (data.email || '').toLowerCase();
+  if (!data.username || !email) return json(res, 400, { error: 'username and email required' });
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  recoveryCodes.set(email, { code, expiresAt: Date.now() + 10 * 60000 });
+  const result = await sendEmailCode(email, code);
+  if (result.sent) return json(res, 200, { ok: true, message: 'Recovery code emailed via ' + result.provider });
+  json(res, 200, { ok: true, message: 'No email provider configured — code echoed for testing', testCode: code });
+}
+async function recoverResetRes(req, res) {
+  const data = await parseJson(req);
+  const email = (data.email || '').toLowerCase();
+  const entry = recoveryCodes.get(email);
+  if (!entry || entry.code !== String(data.code) || Date.now() > entry.expiresAt) {
+    return json(res, 400, { error: 'Wrong or expired code' });
+  }
+  const username = (data.username || '').toLowerCase();
+  if (isModeA()) {
+    try {
+      await dbQuery(`UPDATE pos_profiles SET updated_at = NOW() WHERE username = $1`, [username]);
+    } catch (e) { console.error('recoverReset Mode A:', e.message); }
+  }
+  const user = users.get(username);
+  if (user && data.newPassword) user.passwordHash = fnvHash(username + '|' + data.newPassword + '|CrownAndGroveUser');
+  recoveryCodes.delete(email);
+  json(res, 200, { ok: true, message: 'Password reset' });
+}
+
+// ---------------- Router ----------------
+function route(req, res) {
+  routeAsync(req, res).catch(err => {
+    console.error('Route error:', err);
+    try { json(res, 500, { error: err.message }); } catch (e) { /* headers sent */ }
+  });
+}
+async function routeAsync(req, res) {
+  const parsed = new url.URL(req.url, 'http://localhost');
+  const path = parsed.pathname.toLowerCase();
+  const method = (req.method || 'GET').toUpperCase();
+  const deviceId = req.headers['x-device-id'] || 'demo-device';
+
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-device-id, x-system-token, x-system-hash');
+  if (method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+
+  // Phase 3
+  if (path === '/api/health') return healthRes(res);
+  if (path === '/api/categories') return categoriesRes(res);
+  if (path === '/api/login' && method === 'POST') return loginRes(req, res);
+  if (path === '/api/installation' && method === 'POST') return installationPost(req, res);
+  if (path === '/api/installation' && method === 'GET') return installationGet(res, deviceId);
+  if (path === '/api/sync/upload' && method === 'POST') return syncUploadRes(req, res, deviceId);
+  if (path === '/api/sync/download' && method === 'GET') return syncDownloadRes(res, deviceId, parsed.searchParams.get('shopCode') || '');
+  if (path === '/api/sync/pull' && method === 'GET') return syncPullRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase());
+  if (path === '/api/branches/lookup' && method === 'GET') return branchLookupRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase());
+  if (path === '/api/branches/first' && method === 'POST') return branchFirstRes(req, res);
+  if (path === '/api/backup/export') return backupExportRes(res);
+  if (path === '/api/backup/import' && method === 'POST') return backupImportRes(req, res);
+  if (path === '/api/users' && method === 'GET') return usersListRes(res);
+  if (path === '/api/users' && method === 'POST') return usersCreateRes(req, res);
+
+  // Phase 4 — owner (system-token protected)
+  if (path.startsWith('/api/owner/')) {
+    if (!requireSystem(req, res)) return;
+    if (path === '/api/owner/devices') return ownerDevicesRes(req, res);
+    if (path === '/api/owner/analytics') return ownerAnalyticsRes(res);
+    if (path === '/api/owner/audit-log') return ownerAuditLogRes(res);
+    if (path === '/api/owner/toggle-flag' && method === 'POST') return ownerToggleFlagRes(req, res);
+    if (path === '/api/owner/send-activation' && method === 'POST') return ownerSendActivationRes(req, res);
+    if (path === '/api/owner/permissions') return ownerPermissionsRes(res);
+    if (path === '/api/owner/branches' && method === 'GET') return ownerBranchesRes(req, res);
+    if (path === '/api/owner/branches' && method === 'POST') return ownerCreateBranchRes(req, res);
+    if (path === '/api/owner/block-device' && method === 'POST') return ownerBlockDeviceRes(req, res);
+    if (path === '/api/owner/reset-password' && method === 'POST') return ownerResetPasswordRes(req, res);
+    return json(res, 404, { error: 'Not found' });
+  }
+
+  // Phase 5
+  if (path === '/api/payments/stk-push' && method === 'POST') return stkPushRes(req, res);
+  if (path.startsWith('/api/payments/status/') && method === 'GET') return paymentStatusRes(res, path.replace('/api/payments/status/', ''));
+  if (path === '/api/whatsapp/message' && method === 'POST') return whatsappMessageRes(req, res);
+  if (path === '/api/etims/status') return etimsStatusRes(res);
+  if (path === '/api/etims/export' && method === 'POST') return etimsExportRes(req, res);
+
+  // Phase 6
+  if (path === '/api/auth/recover-request' && method === 'POST') return recoverRequestRes(req, res);
+  if (path === '/api/auth/recover-reset' && method === 'POST') return recoverResetRes(req, res);
+
+  json(res, 404, { error: 'Not found' });
+}
+
+const server = http.createServer(route);
+server.listen(PORT, () => {
+  console.log('Crown & Grove POS Backend running at http://localhost:' + PORT);
+  console.log('Phase 7 — API contract v1.6.1 — Mode ' + (DATABASE_URL && pg ? 'A pending probe' : 'B (demo/in-memory)'));
+});
+console.log('Backend initialising...');

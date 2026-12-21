@@ -1,0 +1,17 @@
+{
+  "name": "crown-grove-backend",
+  "version": "1.6.1",
+  "description": "Crown & Grove POS backend — dual-mode API server (PostgreSQL Mode A / in-memory Mode B)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "pg": "^8.11.3"
+  },
+  "keywords": ["pos", "supabase", "postgres", "mpesa"],
+  "license": "UNLICENSED"
+}
