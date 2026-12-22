@@ -303,6 +303,9 @@ async function installationPost(req, res) {
 
   if (isModeA()) {
     try {
+      if (await isDeviceDeleted(deviceId)) {
+        return json(res, 403, { ok:false, deleted:true, error:'This device was removed by system. Contact support.' });
+      }
       await dbQuery(
         `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, activated_until, mode, status, days_remaining, hours_remaining, last_seen_at, shop_code, app_version)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
@@ -470,6 +473,9 @@ async function syncDownloadRes(res, deviceId, shopCode) {
   shopCode = String(shopCode||'').trim().toUpperCase();
   if (isModeA()) {
     try {
+      if (await isDeviceDeleted(deviceId)) {
+        return json(res, 403, { ok:false, deleted:true, error:'This device was removed by system. Contact support.' });
+      }
       let r = await dbQuery('SELECT i.*, s.business_name, s.branch_name FROM installations i LEFT JOIN pos_shops s ON s.shop_code = i.shop_code WHERE i.device_id = $1', [deviceId]);
       if (!r.rows[0]) {
         // Ensure a row exists so owner-issued activations have a target.
@@ -794,10 +800,10 @@ async function ownerToggleFlagRes(req, res) {
 async function ownerSendActivationRes(req, res) {
   const data = await parseJson(req);
   const deviceId = data.deviceId || '';
-  const days = Number(data.days) || 30;
+  const days = Math.min(3650, Math.max(0, parseInt(data.days ?? 30, 10)));
   if (!deviceId) return json(res, 400, { error: 'deviceId required' });
   const code = data.code || ('CG1.' + Math.random().toString(36).slice(2, 10).toUpperCase());
-  const until = Date.now() + days * 86400000;
+  const until = days > 0 ? (Date.now() + days * 86400000) : Date.now();
 
   if (isModeA()) {
     try {
@@ -833,6 +839,32 @@ function ownerPermissionsRes(res) {
 
 // ---------------- Feedback (all users) / Owner actions ----------------
 const feedbackStore = []; // Mode B fallback
+const deletedDevices = new Set(); // Mode B tombstones
+
+async function markDeviceDeleted(deviceId){
+  deletedDevices.add(deviceId);
+  if (isModeA()) {
+    try {
+      await dbQuery(`CREATE TABLE IF NOT EXISTS deleted_devices (
+        device_id TEXT PRIMARY KEY,
+        deleted_at TIMESTAMPTZ DEFAULT NOW(),
+        reason TEXT
+      )`);
+      await dbQuery(`INSERT INTO deleted_devices (device_id, reason) VALUES ($1,$2)
+        ON CONFLICT (device_id) DO UPDATE SET deleted_at=NOW(), reason=EXCLUDED.reason`, [deviceId, 'deleted-by-system']);
+    } catch(e) { console.error('markDeviceDeleted tombstone error:', e.message); }
+  }
+}
+async function isDeviceDeleted(deviceId){
+  if (deletedDevices.has(deviceId)) return true;
+  if (isModeA()) {
+    try {
+      const r = await dbQuery(`SELECT device_id FROM deleted_devices WHERE device_id=$1 LIMIT 1`, [deviceId]);
+      return !!r.rows[0];
+    } catch(e) { return false; }
+  }
+  return false;
+}
 
 async function feedbackSubmitRes(req, res) {
   const data = await parseJson(req);
@@ -932,14 +964,15 @@ async function ownerDeleteDeviceRes(req, res) {
   const data = await parseJson(req);
   const deviceId = String(data.deviceId || '').trim();
   if (!deviceId) return json(res, 400, { error: 'deviceId required' });
+  await markDeviceDeleted(deviceId);
   if (isModeA()) {
     try {
       const r = await dbQuery(`DELETE FROM installations WHERE device_id = $1 RETURNING device_id`, [deviceId]);
-      return json(res, 200, { ok: true, deviceId, deleted: (r.rowCount||0) > 0, mode: 'A' });
+      return json(res, 200, { ok: true, deviceId, deleted: true, deactivated: true, mode: 'A' });
     } catch (e) { console.error('ownerDeleteDevice error:', e.message); return json(res, 500, { error: e.message }); }
   }
-  const existed = installations.delete(deviceId);
-  return json(res, 200, { ok: true, deviceId, deleted: existed, mode: 'B' });
+  installations.delete(deviceId);
+  return json(res, 200, { ok: true, deviceId, deleted: true, deactivated: true, mode: 'B' });
 }
 
 async function ownerSetStorageLimitRes(req, res) {
