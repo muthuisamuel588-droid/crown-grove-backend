@@ -324,9 +324,9 @@ async function installationPost(req, res) {
            hours_remaining = CASE WHEN installations.mode IN ('trial','expired','locked') THEN EXCLUDED.hours_remaining ELSE installations.hours_remaining END,
            updated_at = NOW()`,
         [deviceId, data.installationId || ('install-' + Math.random().toString(36).slice(2, 12)),
-         data.trialStart || now, data.trialEnd || (now + 7 * 86400000),
-         data.activatedUntil || 0, data.mode || 'trial', data.status || '7-day trial active',
-         data.daysRemaining != null ? data.daysRemaining : 7, data.hoursRemaining != null ? data.hoursRemaining : 168,
+         data.trialStart || now, data.trialEnd || (now + 30 * 86400000),
+         data.activatedUntil || 0, data.mode || 'trial', data.status || '30-day trial active',
+         data.daysRemaining != null ? data.daysRemaining : 30, data.hoursRemaining != null ? data.hoursRemaining : 720,
          now, (data.shopCode?String(data.shopCode).trim().toUpperCase():null), data.appVersion || '1.6.1']
       );
       // best-effort storage reporting (columns may not exist yet)
