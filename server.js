@@ -333,6 +333,24 @@ async function installationPost(req, res) {
       if (data.storageBytes != null && Number.isFinite(Number(data.storageBytes))) {
         try { await dbQuery('UPDATE installations SET storage_bytes = $2, updated_at = NOW() WHERE device_id = $1', [deviceId, Number(data.storageBytes)]); } catch(e2) { /* column may not exist */ }
       }
+      // Auto-register the shop so System sees the business name for new signups.
+      // Only when a shop code is present; never overwrite existing non-empty names.
+      const regShopCode = data.shopCode ? String(data.shopCode).trim().toUpperCase() : '';
+      if (regShopCode) {
+        try {
+          await dbQuery(
+            `INSERT INTO pos_shops (shop_code, owner_id, business_name, branch_name, location, owner_name, owner_phone, created_by)
+             VALUES ($1,'',$2,$3,$4,$5,$6,'device')
+             ON CONFLICT (shop_code) DO UPDATE SET
+               business_name = CASE WHEN EXCLUDED.business_name <> '' THEN EXCLUDED.business_name ELSE pos_shops.business_name END,
+               branch_name = CASE WHEN EXCLUDED.branch_name <> '' THEN EXCLUDED.branch_name ELSE pos_shops.branch_name END,
+               owner_name = CASE WHEN EXCLUDED.owner_name <> '' THEN EXCLUDED.owner_name ELSE pos_shops.owner_name END,
+               owner_phone = CASE WHEN EXCLUDED.owner_phone <> '' THEN EXCLUDED.owner_phone ELSE pos_shops.owner_phone END,
+               updated_at = NOW()`,
+            [regShopCode, String(data.businessName||''), String(data.branchName||''), String(data.location||''), String(data.ownerName||''), String(data.ownerPhone||'')]
+          );
+        } catch(e3) { /* pos_shops unavailable — non-fatal */ }
+      }
       const r = await dbQuery('SELECT * FROM installations WHERE device_id = $1', [deviceId]);
       const inst = mapInstallationRow(r.rows[0]);
       if (inst.blocked) { inst.mode = 'locked'; inst.status = 'Blocked by system'; inst.active = false; }
