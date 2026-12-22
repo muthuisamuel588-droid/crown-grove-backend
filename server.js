@@ -243,11 +243,22 @@ async function sendEmailCode(email, code) {
 // ---------------- Endpoint handlers ----------------
 function healthRes(res) {
   json(res, 200, {
-    status: 'ok', version: '1.6.1',
+    status: 'ok', version: '1.7.0',
     sync: 'feature-flag-offline-by-default',
     mode: isModeA() ? 'Mode A (database-backed)' : 'Mode B (demo/in-memory)',
     ownerDashboard: ownerDashboardEnabled,
   });
+}
+
+// Latest Android app build — devices compare against their APP_VERSION and
+// show an update notice in Settings when they differ.
+const LATEST_APK = {
+  latest: '1.7.0',
+  minVersion: '1.6.1',
+  notes: 'Activation sync, account recovery, join confirmation, correct version.',
+};
+function versionRes(res) {
+  json(res, 200, { ok: true, ...LATEST_APK, serverTime: Date.now() });
 }
 
 function categoriesRes(res) {
@@ -1170,6 +1181,7 @@ async function routeAsync(req, res) {
 
   // Phase 3
   if (path === '/api/health') return healthRes(res);
+  if (path === '/api/version') return versionRes(res);
   if (path === '/api/categories') return categoriesRes(res);
   if (path === '/api/login' && method === 'POST') return loginRes(req, res);
   if (path === '/api/installation' && method === 'POST') return installationPost(req, res);
