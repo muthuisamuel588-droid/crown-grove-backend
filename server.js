@@ -1319,12 +1319,20 @@ async function ensureCloudSyncGrants(){
   if(cloudSyncGrantsReady || !isModeA()) return;
   try{
     await dbQuery('GRANT SELECT, INSERT, UPDATE, DELETE ON public.pos_profiles, public.pos_products, public.pos_sales, public.pos_expenses, public.pos_credit_payments TO anon, authenticated');
-    await dbQuery(`DO $$ BEGIN
-      CREATE POLICY "pos update profiles" ON pos_profiles FOR UPDATE USING (true) WITH CHECK (true);
-    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
-    await dbQuery(`DO $$ BEGIN
-      CREATE POLICY "pos delete profiles" ON pos_profiles FOR DELETE USING (true);
-    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    await dbQuery(`DO $$
+      DECLARE t TEXT;
+      BEGIN
+        FOREACH t IN ARRAY ARRAY['pos_profiles','pos_products','pos_sales','pos_expenses','pos_credit_payments'] LOOP
+          EXECUTE format('DROP POLICY IF EXISTS "pos read all" ON %I', t);
+          EXECUTE format('CREATE POLICY "pos read all" ON %I FOR SELECT TO anon, authenticated USING (true)', t);
+          EXECUTE format('DROP POLICY IF EXISTS "pos insert" ON %I', t);
+          EXECUTE format('CREATE POLICY "pos insert" ON %I FOR INSERT TO anon, authenticated WITH CHECK (true)', t);
+        END LOOP;
+      END $$`);
+    await dbQuery('DROP POLICY IF EXISTS "pos update profiles" ON pos_profiles');
+    await dbQuery('CREATE POLICY "pos update profiles" ON pos_profiles FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true)');
+    await dbQuery('DROP POLICY IF EXISTS "pos delete profiles" ON pos_profiles');
+    await dbQuery('CREATE POLICY "pos delete profiles" ON pos_profiles FOR DELETE TO anon, authenticated USING (true)');
     cloudSyncGrantsReady = true;
   }catch(e){ console.error('ensureCloudSyncGrants:', e.message); }
 }
