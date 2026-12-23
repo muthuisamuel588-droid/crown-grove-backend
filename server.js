@@ -755,6 +755,65 @@ async function ownerSuspendUserRes(req, res) {
   return json(res, 200, { ok: true, username, shopCode, suspended, mode: 'B' });
 }
 
+async function ownerPendingUsersRes(res) {
+  if (isModeA()) {
+    try {
+      const r = await dbQuery(
+        `SELECT id, username, display_name, role, active, shop_code, phone, synced_at
+         FROM pos_profiles WHERE active = false ORDER BY synced_at DESC NULLS LAST LIMIT 200`
+      );
+      return json(res, 200, { ok: true, users: r.rows, mode: 'A' });
+    } catch (e) { console.error('pendingUsers error:', e.message); return json(res, 500, { error: e.message }); }
+  }
+  const list = Array.from(users.values()).filter(u => u.active === false).map(u => ({
+    id: u.username, username: u.username, display_name: u.displayName || u.username,
+    role: u.role || 'cashier', active: false, shop_code: u.shopCode || ''
+  }));
+  return json(res, 200, { ok: true, users: list, mode: 'B' });
+}
+
+async function ownerVerifyUserRes(req, res) {
+  const data = await parseJson(req);
+  const id = String(data.id || '').trim();
+  const username = String(data.username || '').trim().toLowerCase();
+  const shopCode = String(data.shopCode || '').trim().toUpperCase();
+  const active = data.active !== false;
+  if (!id && !username) return json(res, 400, { error: 'id or username required' });
+  if (isModeA()) {
+    try {
+      const r = id
+        ? await dbQuery('UPDATE pos_profiles SET active=$2, synced_at=NOW() WHERE id=$1 RETURNING id, username, shop_code, active', [id, active])
+        : await dbQuery(`UPDATE pos_profiles SET active=$3, synced_at=NOW()
+                         WHERE username=$1 AND ($2 = '' OR shop_code=$2) RETURNING id, username, shop_code, active`,
+                        [username, shopCode, active]);
+      if (!r.rows[0]) return json(res, 404, { error: 'User not found' });
+      return json(res, 200, { ok: true, user: r.rows[0], mode: 'A' });
+    } catch (e) { console.error('verifyUser error:', e.message); return json(res, 500, { error: e.message }); }
+  }
+  const u = users.get(username);
+  if (!u) return json(res, 404, { error: 'User not found' });
+  u.active = active;
+  return json(res, 200, { ok: true, username, active, mode: 'B' });
+}
+
+async function ownerDeleteUserRes(req, res) {
+  const data = await parseJson(req);
+  const id = String(data.id || '').trim();
+  const username = String(data.username || '').trim().toLowerCase();
+  const shopCode = String(data.shopCode || '').trim().toUpperCase();
+  if (!id && !username) return json(res, 400, { error: 'id or username required' });
+  if (isModeA()) {
+    try {
+      const r = id
+        ? await dbQuery('DELETE FROM pos_profiles WHERE id=$1 RETURNING id, username', [id])
+        : await dbQuery(`DELETE FROM pos_profiles WHERE username=$1 AND ($2 = '' OR shop_code=$2) RETURNING id, username`, [username, shopCode]);
+      return json(res, 200, { ok: true, count: r.rows.length, mode: 'A' });
+    } catch (e) { console.error('deleteUser error:', e.message); return json(res, 500, { error: e.message }); }
+  }
+  if (users.delete(username)) return json(res, 200, { ok: true, count: 1, mode: 'B' });
+  return json(res, 200, { ok: true, count: 0, mode: 'B' });
+}
+
 function backupExportRes(res) {
   json(res, 200, { ok: true, schemaVersion: 2, exportedAt: new Date().toISOString() });
 }
@@ -1312,6 +1371,9 @@ async function routeAsync(req, res) {
     if (path === '/api/owner/revoke-activation' && method === 'POST') return ownerRevokeActivationRes(req, res);
     if (path === '/api/owner/reset-password' && method === 'POST') return ownerResetPasswordRes(req, res);
     if (path === '/api/owner/suspend-user' && method === 'POST') return ownerSuspendUserRes(req, res);
+    if (path === '/api/owner/pending-users' && method === 'GET') return ownerPendingUsersRes(res);
+    if (path === '/api/owner/verify-user' && method === 'POST') return ownerVerifyUserRes(req, res);
+    if (path === '/api/owner/delete-user' && method === 'DELETE') return ownerDeleteUserRes(req, res);
     if (path === '/api/owner/device-usage') return ownerDeviceUsageRes(req, res);
     if (path === '/api/owner/feedback' && method === 'GET') return ownerFeedbackRes(req, res);
     if (path === '/api/owner/feedback/respond' && method === 'POST') return ownerFeedbackRespondRes(req, res);
