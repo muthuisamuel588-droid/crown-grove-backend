@@ -175,6 +175,7 @@ function mapInstallationRow(row) {
     storageBytes: row.storage_bytes != null ? Number(row.storage_bytes) : 0,
     storageLimitBytes: row.storage_limit_bytes != null ? Number(row.storage_limit_bytes) : 0,
     appVersion: row.app_version || '',
+    accountRole: row.account_role || '',
     lastSeen: row.last_seen_at ? new Date(Number(row.last_seen_at)).toISOString() : null,
   };
 }
@@ -307,6 +308,7 @@ async function loginRes(req, res) {
 }
 
 // Device registration + activation state (both modes)
+let accountRoleColumnReady = false;
 async function installationPost(req, res) {
   const data = await parseJson(req);
   const deviceId = req.headers['x-device-id'] || data.deviceId || 'demo-device';
@@ -317,13 +319,18 @@ async function installationPost(req, res) {
       if (await isDeviceDeleted(deviceId)) {
         return json(res, 403, { ok:false, deleted:true, error:'This device was removed by system. Contact support.' });
       }
+      // One-time per process: ensure the account_role column exists.
+      if (!accountRoleColumnReady) {
+        try { await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS account_role TEXT'); accountRoleColumnReady = true; } catch (e0) { /* retry next call */ }
+      }
       await dbQuery(
-        `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, activated_until, mode, status, days_remaining, hours_remaining, last_seen_at, shop_code, app_version)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, activated_until, mode, status, days_remaining, hours_remaining, last_seen_at, shop_code, app_version, account_role)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT (device_id) DO UPDATE SET
            last_seen_at = EXCLUDED.last_seen_at,
            shop_code = COALESCE(EXCLUDED.shop_code, installations.shop_code),
            app_version = EXCLUDED.app_version,
+           account_role = COALESCE(EXCLUDED.account_role, installations.account_role),
            -- A device re-registering with stale local state must never wipe a
            -- remotely applied activation. Only refresh state while still in trial.
            mode = CASE WHEN installations.blocked THEN installations.mode
@@ -338,7 +345,7 @@ async function installationPost(req, res) {
          data.trialStart || now, data.trialEnd || (now + 30 * 86400000),
          data.activatedUntil || 0, data.mode || 'trial', data.status || '30-day trial active',
          data.daysRemaining != null ? data.daysRemaining : 30, data.hoursRemaining != null ? data.hoursRemaining : 720,
-         now, (data.shopCode?String(data.shopCode).trim().toUpperCase():null), data.appVersion || '1.6.1']
+         now, (data.shopCode?String(data.shopCode).trim().toUpperCase():null), data.appVersion || '1.7.0', String(data.accountRole||'').trim().toLowerCase() || null]
       );
       // best-effort storage reporting (columns may not exist yet)
       if (data.storageBytes != null && Number.isFinite(Number(data.storageBytes))) {
@@ -619,6 +626,45 @@ async function ownerBranchesRes(req, res) {
     } catch (e) { console.error('ownerBranches error:', e.message); }
   }
   return json(res, 200, { ok: true, branches: [], total: 0, mode: 'B' });
+}
+
+// System removes one branch (by shopCode) or all branches.
+async function ownerDeleteBranchRes(req, res) {
+  const data = req._parsedBody || await parseJson(req);
+  const shopCode = String(data.shopCode || '').trim().toUpperCase();
+  const all = data.all === true;
+  if (!all && !shopCode) return json(res, 400, { error: 'shopCode required (or all:true)' });
+  if (isModeA()) {
+    try {
+      const r = all
+        ? await dbQuery('DELETE FROM pos_shops RETURNING shop_code')
+        : await dbQuery('DELETE FROM pos_shops WHERE shop_code = $1 RETURNING shop_code', [shopCode]);
+      return json(res, 200, { ok: true, removed: r.rows.map(x => x.shop_code), count: r.rows.length, mode: 'A' });
+    } catch (e) { console.error('ownerDeleteBranch error:', e.message); return json(res, 500, { error: e.message }); }
+  }
+  let removed = [];
+  if (all) { removed = Array.from(shops.keys()); shops.clear(); }
+  else if (shops.has(shopCode)) { shops.delete(shopCode); removed = [shopCode]; }
+  return json(res, 200, { ok: true, removed, count: removed.length, mode: 'B' });
+}
+
+// System resets Network Overview data (sales-driven totals) to start afresh.
+async function ownerResetNetworkDataRes(req, res) {
+  const data = req._parsedBody || await parseJson(req);
+  const includeProducts = data.includeProducts === true;
+  const tables = ['pos_sales', 'pos_expenses', 'pos_credit_payments'];
+  if (includeProducts) tables.push('pos_products');
+  if (isModeA()) {
+    try {
+      const counts = {};
+      for (const t of tables) {
+        const r = await dbQuery(`DELETE FROM ${t} RETURNING id`);
+        counts[t] = r.rows.length;
+      }
+      return json(res, 200, { ok: true, cleared: counts, mode: 'A' });
+    } catch (e) { console.error('ownerResetNetworkData error:', e.message); return json(res, 500, { error: e.message }); }
+  }
+  return json(res, 200, { ok: true, cleared: {}, mode: 'B' });
 }
 
 async function ownerCreateBranchRes(req, res) {
@@ -936,12 +982,56 @@ async function ownerFeedbackRes(req, res) {
         device_id TEXT, shop_code TEXT, business_name TEXT, username TEXT, phone TEXT,
         type TEXT, message TEXT, created_at TIMESTAMPTZ DEFAULT NOW()
       )`);
+      await dbQuery(`ALTER TABLE pos_feedback ADD COLUMN IF NOT EXISTS response TEXT`);
+      await dbQuery(`ALTER TABLE pos_feedback ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ`);
       const r = await dbQuery(`SELECT * FROM pos_feedback ORDER BY created_at DESC LIMIT 200`);
-      const items = r.rows.map(x => ({ id:x.id, createdAt:x.created_at, deviceId:x.device_id||'', shopCode:x.shop_code||'', businessName:x.business_name||'', username:x.username||'', phone:x.phone||'', type:x.type||'feedback', message:x.message||'' }));
+      const items = r.rows.map(x => ({ id:x.id, createdAt:x.created_at, deviceId:x.device_id||'', shopCode:x.shop_code||'', businessName:x.business_name||'', username:x.username||'', phone:x.phone||'', type:x.type||'feedback', message:x.message||'', response:x.response||'', respondedAt:x.responded_at||null }));
       return json(res, 200, { ok: true, feedback: items, total: items.length, mode: 'A' });
     } catch (e) { console.error('ownerFeedback Mode A error:', e.message); }
   }
   json(res, 200, { ok: true, feedback: feedbackStore, total: feedbackStore.length, mode: 'B' });
+}
+
+// System responds to a feedback message.
+async function ownerFeedbackRespondRes(req, res) {
+  const data = await parseJson(req);
+  const id = String(data.id || '').trim();
+  const response = String(data.response || '').trim();
+  if (!id || !response) return json(res, 400, { error: 'id and response required' });
+  if (isModeA()) {
+    try {
+      await dbQuery(`ALTER TABLE pos_feedback ADD COLUMN IF NOT EXISTS response TEXT`);
+      await dbQuery(`ALTER TABLE pos_feedback ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ`);
+      const r = await dbQuery(`UPDATE pos_feedback SET response = $2, responded_at = NOW() WHERE id = $1 RETURNING id`, [id, response]);
+      if (!r.rows[0]) return json(res, 404, { error: 'Feedback not found' });
+      return json(res, 200, { ok: true, id, mode: 'A' });
+    } catch (e) { console.error('feedbackRespond error:', e.message); return json(res, 500, { error: e.message }); }
+  }
+  const item = feedbackStore.find(f => f.id === id);
+  if (!item) return json(res, 404, { error: 'Feedback not found' });
+  item.response = response;
+  item.respondedAt = new Date().toISOString();
+  return json(res, 200, { ok: true, id, mode: 'B' });
+}
+
+// System deletes one feedback message (id) or all of them (all:true).
+async function ownerFeedbackDeleteRes(req, res) {
+  const data = await parseJson(req);
+  const id = String(data.id || '').trim();
+  const all = data.all === true;
+  if (!all && !id) return json(res, 400, { error: 'id required (or all:true)' });
+  if (isModeA()) {
+    try {
+      const r = all
+        ? await dbQuery('DELETE FROM pos_feedback RETURNING id')
+        : await dbQuery('DELETE FROM pos_feedback WHERE id = $1 RETURNING id', [id]);
+      return json(res, 200, { ok: true, count: r.rows.length, mode: 'A' });
+    } catch (e) { console.error('feedbackDelete error:', e.message); return json(res, 500, { error: e.message }); }
+  }
+  let count = 0;
+  if (all) { count = feedbackStore.length; feedbackStore.length = 0; }
+  else { const i = feedbackStore.findIndex(f => f.id === id); if (i >= 0) { feedbackStore.splice(i, 1); count = 1; } }
+  return json(res, 200, { ok: true, count, mode: 'B' });
 }
 
 async function ownerRevokeActivationRes(req, res) {
@@ -1211,6 +1301,8 @@ async function routeAsync(req, res) {
     if (path === '/api/owner/permissions') return ownerPermissionsRes(res);
     if (path === '/api/owner/branches' && method === 'GET') return ownerBranchesRes(req, res);
     if (path === '/api/owner/branches' && method === 'POST') return ownerCreateBranchRes(req, res);
+    if (path === '/api/owner/branches' && method === 'DELETE') return ownerDeleteBranchRes(req, res);
+    if (path === '/api/owner/reset-network-data' && method === 'POST') return ownerResetNetworkDataRes(req, res);
     if (path === '/api/owner/block-device' && method === 'POST') return ownerBlockDeviceRes(req, res);
     if (path === '/api/owner/suspend-device' && method === 'POST') return ownerSuspendDeviceRes(req, res);
     if (path === '/api/owner/hide-device' && method === 'POST') return ownerHideDeviceRes(req, res);
@@ -1222,6 +1314,8 @@ async function routeAsync(req, res) {
     if (path === '/api/owner/suspend-user' && method === 'POST') return ownerSuspendUserRes(req, res);
     if (path === '/api/owner/device-usage') return ownerDeviceUsageRes(req, res);
     if (path === '/api/owner/feedback') return ownerFeedbackRes(req, res);
+    if (path === '/api/owner/feedback/respond' && method === 'POST') return ownerFeedbackRespondRes(req, res);
+    if (path === '/api/owner/feedback' && method === 'DELETE') return ownerFeedbackDeleteRes(req, res);
     return json(res, 404, { error: 'Not found' });
   }
 
