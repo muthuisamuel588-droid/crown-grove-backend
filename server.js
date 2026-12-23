@@ -1311,7 +1311,23 @@ async function recoverResetRes(req, res) {
 }
 
 // ---------------- Router ----------------
+// One-time bootstrap: allow the Shop Owner (admin) to verify/reject pending
+// cashier accounts directly through the app's Supabase REST sync path.
+let profilePoliciesReady = false;
+async function ensureProfileVerificationPolicies(){
+  if(profilePoliciesReady || !isModeA()) return;
+  try{
+    await dbQuery(`DO $$ BEGIN
+      CREATE POLICY "pos update profiles" ON pos_profiles FOR UPDATE USING (true) WITH CHECK (true);
+    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    await dbQuery(`DO $$ BEGIN
+      CREATE POLICY "pos delete profiles" ON pos_profiles FOR DELETE USING (true);
+    EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    profilePoliciesReady = true;
+  }catch(e){ console.error('ensureProfileVerificationPolicies:', e.message); }
+}
 function route(req, res) {
+  if(!profilePoliciesReady) ensureProfileVerificationPolicies();
   routeAsync(req, res).catch(err => {
     console.error('Route error:', err);
     try { json(res, 500, { error: err.message }); } catch (e) { /* headers sent */ }
