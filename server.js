@@ -1313,7 +1313,7 @@ async function routeAsync(req, res) {
     if (path === '/api/owner/reset-password' && method === 'POST') return ownerResetPasswordRes(req, res);
     if (path === '/api/owner/suspend-user' && method === 'POST') return ownerSuspendUserRes(req, res);
     if (path === '/api/owner/device-usage') return ownerDeviceUsageRes(req, res);
-    if (path === '/api/owner/feedback') return ownerFeedbackRes(req, res);
+    if (path === '/api/owner/feedback' && method === 'GET') return ownerFeedbackRes(req, res);
     if (path === '/api/owner/feedback/respond' && method === 'POST') return ownerFeedbackRespondRes(req, res);
     if (path === '/api/owner/feedback' && method === 'DELETE') return ownerFeedbackDeleteRes(req, res);
     return json(res, 404, { error: 'Not found' });
