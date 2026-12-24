@@ -423,10 +423,13 @@ async function syncUploadRes(req, res, deviceId) {
     try {
       for (const s of (data.sales || [])) {
         await dbQuery(
-          `INSERT INTO pos_sales (id, receipt_no, device_id, shop_code, date, category_name, status, cashier, customer_name, customer_phone, payment, subtotal, vat, discount, total, points_earned, points_redeemed, items)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-           ON CONFLICT (id) DO NOTHING`,
-          [s.id, s.receipt_no, deviceId, s.shop_code || shopCode, s.date, s.category_name, s.status || 'completed',
+          `INSERT INTO pos_sales (id, receipt_no, device_id, shop_code, shop_name, date, category_id, category_name, status, cashier, customer_name, customer_phone, payment, subtotal, vat, discount, total, points_earned, points_redeemed, items)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+           ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, payment=EXCLUDED.payment, subtotal=EXCLUDED.subtotal,
+             vat=EXCLUDED.vat, discount=EXCLUDED.discount, total=EXCLUDED.total, items=EXCLUDED.items,
+             customer_name=EXCLUDED.customer_name, customer_phone=EXCLUDED.customer_phone,
+             shop_name=COALESCE(EXCLUDED.shop_name, pos_sales.shop_name), category_id=COALESCE(EXCLUDED.category_id, pos_sales.category_id)`,
+          [s.id, s.receipt_no, deviceId, s.shop_code || shopCode, s.shop_name || '', s.date, s.category_id || null, s.category_name || '', s.status || 'completed',
            s.cashier, s.customer_name || '', s.customer_phone || '', s.payment || 'Cash',
            s.subtotal || 0, s.vat || 0, s.discount || 0, s.total || 0, s.points_earned || 0, s.points_redeemed || 0,
            JSON.stringify(s.items || [])]);
@@ -434,38 +437,41 @@ async function syncUploadRes(req, res, deviceId) {
       }
       for (const e of (data.expenses || [])) {
         await dbQuery(
-          `INSERT INTO pos_expenses (id, device_id, shop_code, date, description, category, amount, created_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING`,
-          [e.id, deviceId, e.shop_code || shopCode, e.date, e.description, e.category || 'Other', e.amount || 0, e.created_by || '']);
+          `INSERT INTO pos_expenses (id, device_id, shop_code, shop_name, date, description, category, amount, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           ON CONFLICT (id) DO UPDATE SET description=EXCLUDED.description, category=EXCLUDED.category, amount=EXCLUDED.amount,
+             shop_name=COALESCE(EXCLUDED.shop_name, pos_expenses.shop_name)`,
+          [e.id, deviceId, e.shop_code || shopCode, e.shop_name || '', e.date, e.description, e.category || 'Other', e.amount || 0, e.created_by || '']);
         merged.expenses++;
       }
       for (const p of (data.creditPayments || [])) {
         await dbQuery(
-          `INSERT INTO pos_credit_payments (id, sale_id, receipt_no, customer_name, customer_phone, amount, date, recorded_by, shop_code)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (id) DO NOTHING`,
-          [p.id, p.sale_id || '', p.receipt_no || '', p.customer_name || '', p.customer_phone || '', p.amount || 0, p.date, p.recorded_by || '', p.shop_code || shopCode]);
+          `INSERT INTO pos_credit_payments (id, sale_id, receipt_no, customer_name, customer_phone, amount, date, recorded_by, shop_code, shop_name)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (id) DO NOTHING`,
+          [p.id, p.sale_id || '', p.receipt_no || '', p.customer_name || '', p.customer_phone || '', p.amount || 0, p.date, p.recorded_by || '', p.shop_code || shopCode, p.shop_name || '']);
         merged.creditPayments++;
       }
       for (const p of (data.products || [])) {
         await dbQuery(
-          `INSERT INTO pos_products (id, device_id, shop_code, category_id, name, price, cost, stock, unit, min_stock, barcode, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+          `INSERT INTO pos_products (id, device_id, shop_code, shop_name, category_id, name, price, cost, stock, unit, min_stock, barcode, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
            ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, price=EXCLUDED.price, cost=EXCLUDED.cost,
              stock=EXCLUDED.stock, unit=EXCLUDED.unit, min_stock=EXCLUDED.min_stock, barcode=EXCLUDED.barcode, updated_at=NOW()`,
-          [p.id, deviceId, p.shop_code || shopCode, p.category_id || 1, p.name, p.price || 0, p.cost || 0,
+          [p.id, deviceId, p.shop_code || shopCode, p.shop_name || '', p.category_id || 1, p.name, p.price || 0, p.cost || 0,
            p.stock || 0, p.unit || 'pcs', p.min_stock || 0, p.barcode || '']);
         merged.products++;
       }
       for (const u of (data.users || data.profiles || [])) {
         await dbQuery(
-          `INSERT INTO pos_profiles (id, username, display_name, role, active, permissions, phone, email, provider, shop_code, password_hash)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+          `INSERT INTO pos_profiles (id, username, display_name, role, active, permissions, phone, email, provider, shop_code, shop_name, password_hash)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
            ON CONFLICT (id) DO UPDATE SET username=EXCLUDED.username, display_name=EXCLUDED.display_name,
              role=EXCLUDED.role, active=EXCLUDED.active, permissions=EXCLUDED.permissions, phone=EXCLUDED.phone,
              email=EXCLUDED.email, provider=EXCLUDED.provider, shop_code=EXCLUDED.shop_code,
+             shop_name=COALESCE(NULLIF(EXCLUDED.shop_name,''), pos_profiles.shop_name),
              password_hash=COALESCE(NULLIF(EXCLUDED.password_hash,''), pos_profiles.password_hash), synced_at=NOW()`,
           [u.id, u.username, u.display_name || u.username, u.role || 'cashier', u.active !== false,
-           JSON.stringify(u.permissions || {}), u.phone || '', u.email || '', u.provider || 'email', u.shop_code || shopCode,
+           JSON.stringify(u.permissions || {}), u.phone || '', u.email || '', u.provider || 'email', u.shop_code || shopCode, u.shop_name || '',
            u.password_hash || '']);
         merged.profiles++;
       }
@@ -551,11 +557,11 @@ async function syncPullRes(res, shopCode) {
   if (isModeA()) {
     try {
       const shop = await dbQuery('SELECT * FROM pos_shops WHERE shop_code = $1', [shopCode]);
-      const products = await dbQuery('SELECT id, category_id, name, price, cost, stock, unit, min_stock, barcode, updated_at FROM pos_products WHERE shop_code = $1', [shopCode]);
-      const sales = await dbQuery('SELECT id, receipt_no, device_id, shop_code, date, category_name, status, cashier, customer_name, customer_phone, payment, subtotal, vat, discount, total, points_earned, points_redeemed, items FROM pos_sales WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
-      const expenses = await dbQuery('SELECT id, device_id, shop_code, date, description, category, amount, created_by FROM pos_expenses WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
-      const creditPayments = await dbQuery('SELECT id, sale_id, receipt_no, customer_name, customer_phone, amount, date, recorded_by, shop_code FROM pos_credit_payments WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
-      const profiles = await dbQuery('SELECT id, username, display_name, role, active, permissions, phone, email, provider, shop_code, password_hash FROM pos_profiles WHERE shop_code = $1', [shopCode]);
+      const products = await dbQuery('SELECT id, category_id, name, price, cost, stock, unit, min_stock, barcode, updated_at, shop_name FROM pos_products WHERE shop_code = $1', [shopCode]);
+      const sales = await dbQuery('SELECT id, receipt_no, device_id, shop_code, shop_name, date, category_id, category_name, status, cashier, customer_name, customer_phone, payment, subtotal, vat, discount, total, points_earned, points_redeemed, items FROM pos_sales WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
+      const expenses = await dbQuery('SELECT id, device_id, shop_code, shop_name, date, description, category, amount, created_by FROM pos_expenses WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
+      const creditPayments = await dbQuery('SELECT id, sale_id, receipt_no, customer_name, customer_phone, amount, date, recorded_by, shop_code, shop_name FROM pos_credit_payments WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
+      const profiles = await dbQuery('SELECT id, username, display_name, role, active, permissions, phone, email, provider, shop_code, shop_name, password_hash FROM pos_profiles WHERE shop_code = $1', [shopCode]);
       const found = !!(shop.rows[0] || products.rows.length || sales.rows.length || expenses.rows.length || creditPayments.rows.length || profiles.rows.length);
       return json(res, 200, {
         ok: true, found, mode: 'A', shop: shop.rows[0] ? mapShopRow(shop.rows[0]) : { shopCode },
@@ -639,6 +645,7 @@ async function ownerDeleteBranchRes(req, res) {
       const r = all
         ? await dbQuery('DELETE FROM pos_shops RETURNING shop_code')
         : await dbQuery('DELETE FROM pos_shops WHERE shop_code = $1 RETURNING shop_code', [shopCode]);
+      await recordServerAudit('system', 'Branch deleted', all ? 'All branches (' + r.rows.length + ')' : shopCode);
       return json(res, 200, { ok: true, removed: r.rows.map(x => x.shop_code), count: r.rows.length, mode: 'A' });
     } catch (e) { console.error('ownerDeleteBranch error:', e.message); return json(res, 500, { error: e.message }); }
   }
@@ -661,6 +668,7 @@ async function ownerResetNetworkDataRes(req, res) {
         const r = await dbQuery(`DELETE FROM ${t} RETURNING id`);
         counts[t] = r.rows.length;
       }
+      await recordServerAudit('system', 'Network data reset', JSON.stringify(counts));
       return json(res, 200, { ok: true, cleared: counts, mode: 'A' });
     } catch (e) { console.error('ownerResetNetworkData error:', e.message); return json(res, 500, { error: e.message }); }
   }
@@ -700,6 +708,7 @@ async function ownerBlockDeviceRes(req, res) {
   if (isModeA()) {
     try {
       await dbQuery('UPDATE installations SET blocked = $2, updated_at = NOW() WHERE device_id = $1', [deviceId, blocked]);
+      await recordServerAudit('system', blocked ? 'Device suspended' : 'Device unsuspended', deviceId);
       return json(res, 200, { ok: true, deviceId, blocked, mode: 'A' });
     } catch (e) { console.error('ownerBlockDevice error:', e.message); }
   }
@@ -787,6 +796,7 @@ async function ownerVerifyUserRes(req, res) {
                          WHERE username=$1 AND ($2 = '' OR shop_code=$2) RETURNING id, username, shop_code, active`,
                         [username, shopCode, active]);
       if (!r.rows[0]) return json(res, 404, { error: 'User not found' });
+      await recordServerAudit('system', active ? 'Cashier account verified' : 'Cashier account suspended', r.rows[0].username + ' • ' + (r.rows[0].shop_code || ''));
       return json(res, 200, { ok: true, user: r.rows[0], mode: 'A' });
     } catch (e) { console.error('verifyUser error:', e.message); return json(res, 500, { error: e.message }); }
   }
@@ -807,6 +817,7 @@ async function ownerDeleteUserRes(req, res) {
       const r = id
         ? await dbQuery('DELETE FROM pos_profiles WHERE id=$1 RETURNING id, username', [id])
         : await dbQuery(`DELETE FROM pos_profiles WHERE username=$1 AND ($2 = '' OR shop_code=$2) RETURNING id, username`, [username, shopCode]);
+      await recordServerAudit('system', 'Cashier account deleted', r.rows.map(x => x.username).join(', ') || (username || id));
       return json(res, 200, { ok: true, count: r.rows.length, mode: 'A' });
     } catch (e) { console.error('deleteUser error:', e.message); return json(res, 500, { error: e.message }); }
   }
@@ -914,16 +925,55 @@ async function ownerAnalyticsRes(res) {
     },
   });
 }
-async function ownerAuditLogRes(res) {
+async function recordServerAudit(username, action, details, shopCode) {
+  if (!isModeA()) return;
+  try {
+    await dbQuery('INSERT INTO audit_log (username, action, details, shop_code) VALUES ($1,$2,$3,$4)',
+      [String(username || 'system').trim().toLowerCase(), String(action || '').slice(0, 120), String(details || '').slice(0, 1000), String(shopCode || '').trim().toUpperCase()]);
+  } catch (e) { console.error('recordServerAudit error:', e.message); }
+}
+
+async function auditSubmitRes(req, res) {
+  await ensureCloudSyncGrants();
+  const data = await parseJson(req);
+  const shopCode = String(data.shopCode || '').trim().toUpperCase();
+  const events = Array.isArray(data.events) ? data.events.slice(0, 50)
+    : (data.action ? [{ username: data.username, action: data.action, details: data.details }] : []);
+  let recorded = 0;
+  for (const e of events) {
+    // Only important shop/business actions — ignore cloud sync noise.
+    if (e && e.action && !/sync|cloud pull|cloud push/i.test(String(e.action))) {
+      await recordServerAudit(e.username || data.username, e.action, e.details, e.shopCode || shopCode);
+      recorded++;
+    }
+  }
+  return json(res, 200, { ok: true, recorded, mode: isModeA() ? 'A' : 'B' });
+}
+
+async function auditLogByShop(res, shopCode) {
+  await ensureCloudSyncGrants();
+  shopCode = String(shopCode || '').trim().toUpperCase();
   if (isModeA()) {
     try {
-      const r = await dbQuery('SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 60');
-      const auditLog = r.rows.map(a => ({ id: String(a.id || ''), username: a.username || '', action: a.action || '', details: a.details || '', timestamp: a.created_at || a.date || null }));
+      const r = shopCode
+        ? await dbQuery('SELECT * FROM audit_log WHERE shop_code = $1 ORDER BY created_at DESC LIMIT 100', [shopCode])
+        : await dbQuery('SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 100');
+      const auditLog = r.rows.map(a => ({
+        id: String(a.id || ''),
+        username: a.username || '',
+        action: a.action || '',
+        details: a.details || '',
+        shopCode: a.shop_code || '',
+        timestamp: a.created_at ? new Date(Number(a.created_at)).toISOString() : (a.date || null)
+      })).filter(a => !/sync|cloud pull|cloud push/i.test(a.action));
       return json(res, 200, { ok: true, auditLog, total: auditLog.length, mode: 'A' });
-    } catch (e) { console.error('ownerAudit Mode A error:', e.message); }
+    } catch (e) { console.error('auditLogByShop error:', e.message); }
   }
-  const stub = [{ id: 'a1', username: 'system', action: 'System initialized', timestamp: new Date().toISOString(), details: 'Server started (Mode B)' }];
-  json(res, 200, { ok: true, auditLog: stub, total: stub.length, mode: 'B' });
+  return json(res, 200, { ok: true, auditLog: [], total: 0, mode: 'B' });
+}
+
+async function ownerAuditLogRes(res, shopCode) {
+  return auditLogByShop(res, shopCode);
 }
 async function ownerToggleFlagRes(req, res) {
   const data = await parseJson(req);
@@ -955,6 +1005,7 @@ async function ownerSendActivationRes(req, res) {
            VALUES ($1,$2,$3,$4,$5,'monthly','Monthly activation active',$6,$7,$8)`,
           [deviceId, 'install-' + Math.random().toString(36).slice(2, 12), now, now + 7 * 86400000, until, days, days * 24, now]);
       }
+      await recordServerAudit('system', 'Activation sent', deviceId + ' • ' + days + ' days');
       return json(res, 200, { ok: true, message: 'Activation applied to ' + deviceId + ' (' + days + ' days)', code, mode: 'A' });
     } catch (e) { console.error('sendActivation Mode A error:', e.message); }
   }
@@ -1063,6 +1114,7 @@ async function ownerFeedbackRespondRes(req, res) {
       await dbQuery(`ALTER TABLE pos_feedback ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ`);
       const r = await dbQuery(`UPDATE pos_feedback SET response = $2, responded_at = NOW() WHERE id = $1 RETURNING id`, [id, response]);
       if (!r.rows[0]) return json(res, 404, { error: 'Feedback not found' });
+      await recordServerAudit('system', 'Feedback responded', id + ' • ' + response.slice(0, 120));
       return json(res, 200, { ok: true, id, mode: 'A' });
     } catch (e) { console.error('feedbackRespond error:', e.message); return json(res, 500, { error: e.message }); }
   }
@@ -1084,6 +1136,7 @@ async function ownerFeedbackDeleteRes(req, res) {
       const r = all
         ? await dbQuery('DELETE FROM pos_feedback RETURNING id')
         : await dbQuery('DELETE FROM pos_feedback WHERE id = $1 RETURNING id', [id]);
+      await recordServerAudit('system', 'Feedback deleted', all ? ('All feedback (' + r.rows.length + ')') : id);
       return json(res, 200, { ok: true, count: r.rows.length, mode: 'A' });
     } catch (e) { console.error('feedbackDelete error:', e.message); return json(res, 500, { error: e.message }); }
   }
@@ -1105,6 +1158,7 @@ async function ownerRevokeActivationRes(req, res) {
              days_remaining=0, hours_remaining=0, updated_at=NOW()
          WHERE device_id=$1 RETURNING device_id`, [deviceId]);
       if (!r.rows[0]) return json(res, 404, { error: 'Device not found' });
+      await recordServerAudit('system', 'Activation revoked', deviceId);
       return json(res, 200, { ok: true, deviceId, message: 'Activation revoked', mode: 'A' });
     } catch (e) { console.error('ownerRevokeActivation error:', e.message); }
   }
@@ -1131,6 +1185,7 @@ async function ownerHideDeviceRes(req, res) {
     try {
       const r = await dbQuery(`UPDATE installations SET hidden = $2, updated_at = NOW() WHERE device_id = $1 RETURNING device_id`, [deviceId, hidden]);
       if (!r.rows[0]) return json(res, 404, { error: 'Device not found' });
+      await recordServerAudit('system', hidden ? 'Device hidden' : 'Device unhidden', deviceId);
       return json(res, 200, { ok: true, deviceId, hidden, mode: 'A' });
     } catch (e) { console.error('ownerHideDevice error:', e.message); return json(res, 500, { error: 'Could not update device (hidden column may be missing). Run migration.' }); }
   }
@@ -1146,6 +1201,7 @@ async function ownerDeleteDeviceRes(req, res) {
   if (isModeA()) {
     try {
       const r = await dbQuery(`DELETE FROM installations WHERE device_id = $1 RETURNING device_id`, [deviceId]);
+      await recordServerAudit('system', 'Device deleted', deviceId);
       return json(res, 200, { ok: true, deviceId, deleted: true, deactivated: true, mode: 'A' });
     } catch (e) { console.error('ownerDeleteDevice error:', e.message); return json(res, 500, { error: e.message }); }
   }
@@ -1164,6 +1220,7 @@ async function ownerSetStorageLimitRes(req, res) {
     try {
       const r = await dbQuery(`UPDATE installations SET storage_limit_bytes = $2, updated_at = NOW() WHERE device_id = $1 RETURNING device_id`, [deviceId, limitBytes]);
       if (!r.rows[0]) return json(res, 404, { error: 'Device not found' });
+      await recordServerAudit('system', 'Storage limit changed', deviceId + ' • ' + limitMb + ' MB');
       return json(res, 200, { ok: true, deviceId, storageLimitBytes: limitBytes, mode: 'A' });
     } catch (e) { console.error('ownerSetStorageLimit error:', e.message); return json(res, 500, { error: 'Could not save limit (storage_limit_bytes column may be missing). Run migration.' }); }
   }
@@ -1319,15 +1376,23 @@ async function ensureCloudSyncGrants(){
   if(cloudSyncGrantsReady || !isModeA()) return;
   try{
     await dbQuery('GRANT SELECT, INSERT, UPDATE, DELETE ON public.pos_profiles, public.pos_products, public.pos_sales, public.pos_expenses, public.pos_credit_payments TO anon, authenticated');
+    await dbQuery('ALTER TABLE public.audit_log ADD COLUMN IF NOT EXISTS shop_code TEXT');
+    await dbQuery('GRANT SELECT, INSERT ON public.audit_log TO anon, authenticated');
     await dbQuery(`DO $$
       DECLARE t TEXT;
       BEGIN
         FOREACH t IN ARRAY ARRAY['pos_profiles','pos_products','pos_sales','pos_expenses','pos_credit_payments'] LOOP
+          EXECUTE format('ALTER TABLE public.%I ADD COLUMN IF NOT EXISTS shop_name TEXT', t);
           EXECUTE format('DROP POLICY IF EXISTS "pos read all" ON %I', t);
           EXECUTE format('CREATE POLICY "pos read all" ON %I FOR SELECT TO anon, authenticated USING (true)', t);
           EXECUTE format('DROP POLICY IF EXISTS "pos insert" ON %I', t);
           EXECUTE format('CREATE POLICY "pos insert" ON %I FOR INSERT TO anon, authenticated WITH CHECK (true)', t);
+          EXECUTE format('DROP POLICY IF EXISTS "pos update all" ON %I', t);
+          EXECUTE format('CREATE POLICY "pos update all" ON %I FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true)', t);
+          EXECUTE format('DROP POLICY IF EXISTS "pos delete all" ON %I', t);
+          EXECUTE format('CREATE POLICY "pos delete all" ON %I FOR DELETE TO anon, authenticated USING (true)', t);
         END LOOP;
+        ALTER TABLE public.pos_sales ADD COLUMN IF NOT EXISTS category_id INTEGER;
       END $$`);
     await dbQuery('DROP POLICY IF EXISTS "pos update profiles" ON pos_profiles');
     await dbQuery('CREATE POLICY "pos update profiles" ON pos_profiles FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true)');
@@ -1336,8 +1401,8 @@ async function ensureCloudSyncGrants(){
     cloudSyncGrantsReady = true;
   }catch(e){ console.error('ensureCloudSyncGrants:', e.message); }
 }
-function route(req, res) {
-  if(!cloudSyncGrantsReady) ensureCloudSyncGrants();
+async function route(req, res) {
+  if(!cloudSyncGrantsReady) await ensureCloudSyncGrants();
   routeAsync(req, res).catch(err => {
     console.error('Route error:', err);
     try { json(res, 500, { error: err.message }); } catch (e) { /* headers sent */ }
@@ -1374,13 +1439,15 @@ async function routeAsync(req, res) {
 
   // Feedback (any authenticated app user can submit; owner can list)
   if (path === '/api/feedback' && method === 'POST') return feedbackSubmitRes(req, res);
+  if (path === '/api/audit' && method === 'POST') return auditSubmitRes(req, res);
+  if (path === '/api/audit' && method === 'GET') return auditLogByShop(res, parsed.searchParams.get('shopCode') || '');
 
   // Phase 4 — owner (system-token protected)
   if (path.startsWith('/api/owner/')) {
     if (!requireSystem(req, res)) return;
     if (path === '/api/owner/devices') return ownerDevicesRes(req, res);
     if (path === '/api/owner/analytics') return ownerAnalyticsRes(res);
-    if (path === '/api/owner/audit-log') return ownerAuditLogRes(res);
+    if (path === '/api/owner/audit-log') return ownerAuditLogRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase());
     if (path === '/api/owner/toggle-flag' && method === 'POST') return ownerToggleFlagRes(req, res);
     if (path === '/api/owner/send-activation' && method === 'POST') return ownerSendActivationRes(req, res);
     if (path === '/api/owner/permissions') return ownerPermissionsRes(res);
