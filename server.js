@@ -1376,6 +1376,16 @@ async function ensureCloudSyncGrants(){
   if(cloudSyncGrantsReady || !isModeA()) return;
   try{
     await dbQuery('GRANT SELECT, INSERT, UPDATE, DELETE ON public.pos_profiles, public.pos_products, public.pos_sales, public.pos_expenses, public.pos_credit_payments TO anon, authenticated');
+    await dbQuery(`CREATE TABLE IF NOT EXISTS public.pos_shop_config (
+      shop_code TEXT PRIMARY KEY,
+      shops JSONB NOT NULL DEFAULT '[]'::jsonb,
+      active_shop TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+    await dbQuery('ALTER TABLE public.pos_shop_config ENABLE ROW LEVEL SECURITY');
+    await dbQuery('GRANT SELECT, INSERT, UPDATE, DELETE ON public.pos_shop_config TO anon, authenticated');
+    await dbQuery('DROP POLICY IF EXISTS "pos shop config all" ON public.pos_shop_config');
+    await dbQuery('CREATE POLICY "pos shop config all" ON public.pos_shop_config FOR ALL TO anon, authenticated USING (true) WITH CHECK (true)');
     await dbQuery('ALTER TABLE public.audit_log ADD COLUMN IF NOT EXISTS shop_code TEXT');
     await dbQuery('GRANT SELECT, INSERT ON public.audit_log TO anon, authenticated');
     await dbQuery(`DO $$
@@ -1398,6 +1408,8 @@ async function ensureCloudSyncGrants(){
     await dbQuery('CREATE POLICY "pos update profiles" ON pos_profiles FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true)');
     await dbQuery('DROP POLICY IF EXISTS "pos delete profiles" ON pos_profiles');
     await dbQuery('CREATE POLICY "pos delete profiles" ON pos_profiles FOR DELETE TO anon, authenticated USING (true)');
+    // Make PostgREST pick up pos_shop_config and the new columns immediately.
+    await dbQuery("NOTIFY pgrst, 'reload schema'");
     cloudSyncGrantsReady = true;
   }catch(e){ console.error('ensureCloudSyncGrants:', e.message); }
 }

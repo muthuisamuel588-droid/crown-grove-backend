@@ -33,3 +33,15 @@ CREATE POLICY "pos delete profiles" ON pos_profiles FOR DELETE TO anon, authenti
 -- Shop-scoped server audit log (important business actions only).
 ALTER TABLE public.audit_log ADD COLUMN IF NOT EXISTS shop_code TEXT;
 GRANT SELECT, INSERT ON public.audit_log TO anon, authenticated;
+
+-- Cloud-synced shop list (main + optional second shop under the same Shop Code).
+CREATE TABLE IF NOT EXISTS public.pos_shop_config (
+  shop_code TEXT PRIMARY KEY,
+  shops JSONB NOT NULL DEFAULT '[]'::jsonb,
+  active_shop TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE public.pos_shop_config ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.pos_shop_config TO anon, authenticated;
+DROP POLICY IF EXISTS "pos shop config all" ON public.pos_shop_config;
+CREATE POLICY "pos shop config all" ON public.pos_shop_config FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
