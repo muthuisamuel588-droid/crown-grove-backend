@@ -114,9 +114,9 @@ function ensureInstallation(deviceId) {
     installations.set(deviceId, {
       deviceId,
       installationId: 'install-' + Math.random().toString(36).slice(2, 12),
-      trialStart: now, trialEnd: now + 7 * 86400000, activatedUntil: 0,
-      mode: 'trial', status: '7-day trial active', daysRemaining: 7, hoursRemaining: 168,
-      shopCode: '', lastSeen: new Date().toISOString(),
+      trialStart: now, trialEnd: now + 30 * 86400000, activatedUntil: 0,
+      mode: 'trial', status: '30-day trial active', daysRemaining: 30, hoursRemaining: 720,
+      shopCode: '', bindingReleased: false, lastSeen: new Date().toISOString(),
     });
   }
   installations.get(deviceId).lastSeen = new Date().toISOString();
@@ -168,6 +168,7 @@ function mapInstallationRow(row) {
     daysRemaining: row.days_remaining,
     hoursRemaining: row.hours_remaining,
     shopCode: row.shop_code || '',
+    bindingReleased: row.binding_released === true,
     businessName: row.business_name || '',
     branchName: row.branch_name || '',
     blocked: row.blocked === true,
@@ -256,7 +257,7 @@ function healthRes(res) {
 const LATEST_APK = {
   latest: '1.7.1',
   minVersion: '1.6.1',
-  notes: 'Working-shop scoped sales and staff shop switching, scanner upgrades and device binding.',
+  notes: 'Shop-scoped sales with admin working-shop switch, scanner upgrades, device binding and 30-day trial.',
 };
 function versionRes(res) {
   json(res, 200, { ok: true, ...LATEST_APK, serverTime: Date.now() });
@@ -351,10 +352,14 @@ async function installationPost(req, res) {
       }
       // One-time per process: ensure the account_role column exists.
       if (!accountRoleColumnReady) {
-        try { await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS account_role TEXT'); accountRoleColumnReady = true; } catch (e0) { /* retry next call */ }
+        try {
+          await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS account_role TEXT');
+          await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS binding_released BOOLEAN NOT NULL DEFAULT FALSE');
+          accountRoleColumnReady = true;
+        } catch (e0) { /* retry next call */ }
       }
       const requestedShop = normalizeShopBinding(data.shopCode);
-      const existingRow = await dbQuery('SELECT shop_code FROM installations WHERE device_id = $1', [deviceId]);
+      const existingRow = await dbQuery('SELECT shop_code, binding_released FROM installations WHERE device_id = $1', [deviceId]);
       const existingShop = normalizeShopBinding(existingRow.rows[0] && existingRow.rows[0].shop_code);
       if (existingShop && requestedShop && !sameShopBinding(existingShop, requestedShop)) {
         await recordServerAudit('system', 'Device shop switch blocked', deviceId + ' attempted ' + requestedShop + ' • device locked to ' + existingShop, existingShop);
@@ -367,6 +372,7 @@ async function installationPost(req, res) {
          ON CONFLICT (device_id) DO UPDATE SET
            last_seen_at = EXCLUDED.last_seen_at,
            shop_code = CASE WHEN installations.shop_code IS NOT NULL AND installations.shop_code <> '' THEN installations.shop_code ELSE NULLIF(EXCLUDED.shop_code,'') END,
+           binding_released = CASE WHEN COALESCE(NULLIF(installations.shop_code,''), NULLIF(EXCLUDED.shop_code,'')) IS NOT NULL THEN FALSE ELSE installations.binding_released END,
            app_version = EXCLUDED.app_version,
            account_role = COALESCE(EXCLUDED.account_role, installations.account_role),
            -- A device re-registering with stale local state must never wipe a
@@ -383,7 +389,7 @@ async function installationPost(req, res) {
          data.trialStart || now, data.trialEnd || (now + 30 * 86400000),
          data.activatedUntil || 0, data.mode || 'trial', data.status || '30-day trial active',
          data.daysRemaining != null ? data.daysRemaining : 30, data.hoursRemaining != null ? data.hoursRemaining : 720,
-         now, effectiveShop, data.appVersion || '1.7.0', String(data.accountRole||'').trim().toLowerCase() || null]
+         now, effectiveShop, data.appVersion || '1.7.1', String(data.accountRole||'').trim().toLowerCase() || null]
       );
       // best-effort storage reporting (columns may not exist yet)
       if (data.storageBytes != null && Number.isFinite(Number(data.storageBytes))) {
@@ -420,9 +426,10 @@ async function installationPost(req, res) {
   const reqShopB = normalizeShopBinding(data.shopCode);
   const existingShopB = normalizeShopBinding(inst.shopCode);
   if (existingShopB && reqShopB && !sameShopBinding(existingShopB, reqShopB)) {
+    await recordServerAudit('system', 'Device shop switch blocked', deviceId + ' attempted ' + reqShopB + ' • device locked to ' + existingShopB, existingShopB);
     return json(res, 409, { ok: false, code: 'DEVICE_BOUND', boundShopCode: existingShopB, error: 'This device is locked to Shop Code ' + existingShopB + '. Only the Owner/System can release or transfer it.' });
   }
-  if (reqShopB) inst.shopCode = existingShopB || reqShopB;
+  if (reqShopB) { inst.shopCode = existingShopB || reqShopB; inst.bindingReleased = false; }
   if (data.mode) inst.mode = data.mode;
   if (data.storageBytes != null && Number.isFinite(Number(data.storageBytes))) inst.storageBytes = Number(data.storageBytes);
   const daysLeft = Math.max(0, Math.ceil((inst.trialEnd - now) / 86400000));
@@ -434,11 +441,13 @@ async function installationGet(res, deviceId) {
   if (isModeA()) {
     try {
       const r = await dbQuery('SELECT * FROM installations WHERE device_id = $1', [deviceId]);
-      if (r.rows[0]) return json(res, 200, mapInstallationRow(r.rows[0]));
+      if (r.rows[0]) return json(res, 200, Object.assign(mapInstallationRow(r.rows[0]), { registered: true }));
+      return json(res, 200, { deviceId, shopCode: '', bindingReleased: false, registered: false, mode: 'A' });
     } catch (e) { console.error('installationGet Mode A error:', e.message); }
   }
+  const had = installations.has(deviceId);
   ensureInstallation(deviceId);
-  json(res, 200, installations.get(deviceId) || {});
+  json(res, 200, Object.assign({}, installations.get(deviceId) || {}, { registered: had }));
 }
 
 // Sync upload — centralise app data (Mode A: pos_* tables; Mode B: acknowledge)
@@ -571,7 +580,7 @@ async function syncDownloadRes(res, deviceId, shopCode) {
         await dbQuery(
           `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, last_seen_at, shop_code)
            VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (device_id) DO NOTHING`,
-          [deviceId, 'install-' + Math.random().toString(36).slice(2, 12), now, now + 7 * 86400000, now, shopCode || null]);
+          [deviceId, 'install-' + Math.random().toString(36).slice(2, 12), now, now + 30 * 86400000, now, shopCode || null]);
         r = await dbQuery('SELECT i.*, s.business_name, s.branch_name FROM installations i LEFT JOIN pos_shops s ON s.shop_code = i.shop_code WHERE i.device_id = $1', [deviceId]);
       }
       if (r.rows[0]) {
@@ -1050,7 +1059,7 @@ async function ownerSendActivationRes(req, res) {
         await dbQuery(
           `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, activated_until, mode, status, days_remaining, hours_remaining, last_seen_at)
            VALUES ($1,$2,$3,$4,$5,'monthly','Monthly activation active',$6,$7,$8)`,
-          [deviceId, 'install-' + Math.random().toString(36).slice(2, 12), now, now + 7 * 86400000, until, days, days * 24, now]);
+          [deviceId, 'install-' + Math.random().toString(36).slice(2, 12), now, now + 30 * 86400000, until, days, days * 24, now]);
       }
       await recordServerAudit('system', 'Activation sent', deviceId + ' • ' + days + ' days');
       return json(res, 200, { ok: true, message: 'Activation applied to ' + deviceId + ' (' + days + ' days)', code, mode: 'A' });
@@ -1269,11 +1278,11 @@ async function ownerReleaseDeviceRes(req, res) {
       if (!r.rows[0]) return json(res, 404, { error: 'Device not found' });
       const previous = normalizeShopBinding(r.rows[0].shop_code);
       if (wantsRelease) {
-        await dbQuery('UPDATE installations SET shop_code = NULL, updated_at = NOW() WHERE device_id = $1', [deviceId]);
+        await dbQuery('UPDATE installations SET shop_code = NULL, binding_released = TRUE, updated_at = NOW() WHERE device_id = $1', [deviceId]);
         await recordServerAudit('system', 'Device binding released', deviceId + (previous ? ' • was ' + previous : ''), previous);
         return json(res, 200, { ok: true, deviceId, released: true, previousShopCode: previous, shopCode: '', mode: 'A' });
       }
-      await dbQuery('UPDATE installations SET shop_code = $2, updated_at = NOW() WHERE device_id = $1', [deviceId, newShop]);
+      await dbQuery('UPDATE installations SET shop_code = $2, binding_released = FALSE, updated_at = NOW() WHERE device_id = $1', [deviceId, newShop]);
       await recordServerAudit('system', 'Device binding transferred', deviceId + (previous ? ' • ' + previous + ' → ' + newShop : ' → ' + newShop), newShop);
       return json(res, 200, { ok: true, deviceId, released: false, previousShopCode: previous, shopCode: newShop, mode: 'A' });
     } catch (e) { console.error('ownerReleaseDevice error:', e.message); return json(res, 500, { error: e.message }); }
@@ -1282,6 +1291,9 @@ async function ownerReleaseDeviceRes(req, res) {
   if (!inst) return json(res, 404, { error: 'Device not found' });
   const previous = normalizeShopBinding(inst.shopCode);
   inst.shopCode = newShop;
+  inst.bindingReleased = wantsRelease;
+  if (wantsRelease) await recordServerAudit('system', 'Device binding released', deviceId + (previous ? ' • was ' + previous : ''), previous);
+  else await recordServerAudit('system', 'Device binding transferred', deviceId + (previous ? ' • ' + previous + ' → ' + newShop : ' → ' + newShop), newShop);
   return json(res, 200, { ok: true, deviceId, released: wantsRelease, previousShopCode: previous, shopCode: newShop, mode: 'B' });
 }
 
@@ -1452,6 +1464,7 @@ async function ensureCloudSyncGrants(){
   if(cloudSyncGrantsReady || !isModeA()) return;
   try{
     await dbQuery('GRANT SELECT, INSERT, UPDATE, DELETE ON public.pos_profiles, public.pos_products, public.pos_sales, public.pos_expenses, public.pos_credit_payments TO anon, authenticated');
+    await dbQuery('ALTER TABLE public.installations ADD COLUMN IF NOT EXISTS binding_released BOOLEAN NOT NULL DEFAULT FALSE');
     await dbQuery(`CREATE TABLE IF NOT EXISTS public.pos_shop_config (
       shop_code TEXT PRIMARY KEY,
       shops JSONB NOT NULL DEFAULT '[]'::jsonb,
