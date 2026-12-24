@@ -307,6 +307,36 @@ async function loginRes(req, res) {
   json(res, 401, { error: 'Invalid username or password' });
 }
 
+// ---- Device ID ↔ Shop Code binding ----
+// A device ID is bound to the first non-empty Shop Code it registers/uses.
+// Only Owner/System can release or transfer that binding (see ownerReleaseDeviceRes).
+function normalizeShopBinding(v) { return String(v || '').trim().toUpperCase(); }
+function sameShopBinding(a, b) {
+  const x = normalizeShopBinding(a), y = normalizeShopBinding(b);
+  if (!x || !y) return x === y;
+  return x === y || x.replace(/0/g, 'O') === y.replace(/0/g, 'O');
+}
+async function enforceDeviceBinding(res, deviceId, shopCode) {
+  const target = normalizeShopBinding(shopCode);
+  if (!deviceId || !target) return false;
+  let bound = '';
+  if (isModeA()) {
+    try {
+      const r = await dbQuery('SELECT shop_code FROM installations WHERE device_id = $1', [deviceId]);
+      bound = normalizeShopBinding(r.rows[0] && r.rows[0].shop_code);
+    } catch (e) { return false; }
+  } else {
+    const inst = installations.get(deviceId);
+    bound = normalizeShopBinding(inst && inst.shopCode);
+  }
+  if (bound && !sameShopBinding(bound, target)) {
+    await recordServerAudit('system', 'Device shop switch blocked', deviceId + ' attempted ' + target + ' • device locked to ' + bound, bound);
+    json(res, 409, { ok: false, code: 'DEVICE_BOUND', boundShopCode: bound, error: 'This device is locked to Shop Code ' + bound + '. Only the Owner/System can release or transfer it.' });
+    return true;
+  }
+  return false;
+}
+
 // Device registration + activation state (both modes)
 let accountRoleColumnReady = false;
 async function installationPost(req, res) {
@@ -323,12 +353,20 @@ async function installationPost(req, res) {
       if (!accountRoleColumnReady) {
         try { await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS account_role TEXT'); accountRoleColumnReady = true; } catch (e0) { /* retry next call */ }
       }
+      const requestedShop = normalizeShopBinding(data.shopCode);
+      const existingRow = await dbQuery('SELECT shop_code FROM installations WHERE device_id = $1', [deviceId]);
+      const existingShop = normalizeShopBinding(existingRow.rows[0] && existingRow.rows[0].shop_code);
+      if (existingShop && requestedShop && !sameShopBinding(existingShop, requestedShop)) {
+        await recordServerAudit('system', 'Device shop switch blocked', deviceId + ' attempted ' + requestedShop + ' • device locked to ' + existingShop, existingShop);
+        return json(res, 409, { ok: false, code: 'DEVICE_BOUND', boundShopCode: existingShop, error: 'This device is locked to Shop Code ' + existingShop + '. Only the Owner/System can release or transfer it.' });
+      }
+      const effectiveShop = existingShop || requestedShop || null;
       await dbQuery(
         `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, activated_until, mode, status, days_remaining, hours_remaining, last_seen_at, shop_code, app_version, account_role)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT (device_id) DO UPDATE SET
            last_seen_at = EXCLUDED.last_seen_at,
-           shop_code = COALESCE(EXCLUDED.shop_code, installations.shop_code),
+           shop_code = CASE WHEN installations.shop_code IS NOT NULL AND installations.shop_code <> '' THEN installations.shop_code ELSE NULLIF(EXCLUDED.shop_code,'') END,
            app_version = EXCLUDED.app_version,
            account_role = COALESCE(EXCLUDED.account_role, installations.account_role),
            -- A device re-registering with stale local state must never wipe a
@@ -345,7 +383,7 @@ async function installationPost(req, res) {
          data.trialStart || now, data.trialEnd || (now + 30 * 86400000),
          data.activatedUntil || 0, data.mode || 'trial', data.status || '30-day trial active',
          data.daysRemaining != null ? data.daysRemaining : 30, data.hoursRemaining != null ? data.hoursRemaining : 720,
-         now, (data.shopCode?String(data.shopCode).trim().toUpperCase():null), data.appVersion || '1.7.0', String(data.accountRole||'').trim().toLowerCase() || null]
+         now, effectiveShop, data.appVersion || '1.7.0', String(data.accountRole||'').trim().toLowerCase() || null]
       );
       // best-effort storage reporting (columns may not exist yet)
       if (data.storageBytes != null && Number.isFinite(Number(data.storageBytes))) {
@@ -353,7 +391,7 @@ async function installationPost(req, res) {
       }
       // Auto-register the shop so System sees the business name for new signups.
       // Only when a shop code is present; never overwrite existing non-empty names.
-      const regShopCode = data.shopCode ? String(data.shopCode).trim().toUpperCase() : '';
+      const regShopCode = effectiveShop || '';
       if (regShopCode) {
         try {
           await dbQuery(
@@ -379,7 +417,12 @@ async function installationPost(req, res) {
   }
 
   const inst = ensureInstallation(deviceId);
-  if (data.shopCode) inst.shopCode = String(data.shopCode).trim().toUpperCase();
+  const reqShopB = normalizeShopBinding(data.shopCode);
+  const existingShopB = normalizeShopBinding(inst.shopCode);
+  if (existingShopB && reqShopB && !sameShopBinding(existingShopB, reqShopB)) {
+    return json(res, 409, { ok: false, code: 'DEVICE_BOUND', boundShopCode: existingShopB, error: 'This device is locked to Shop Code ' + existingShopB + '. Only the Owner/System can release or transfer it.' });
+  }
+  if (reqShopB) inst.shopCode = existingShopB || reqShopB;
   if (data.mode) inst.mode = data.mode;
   if (data.storageBytes != null && Number.isFinite(Number(data.storageBytes))) inst.storageBytes = Number(data.storageBytes);
   const daysLeft = Math.max(0, Math.ceil((inst.trialEnd - now) / 86400000));
@@ -401,7 +444,8 @@ async function installationGet(res, deviceId) {
 // Sync upload — centralise app data (Mode A: pos_* tables; Mode B: acknowledge)
 async function syncUploadRes(req, res, deviceId) {
   const data = await parseJson(req);
-  const shopCode = String(data.shopCode||'').trim().toUpperCase();
+  const shopCode = normalizeShopBinding(data.shopCode || data.shop_code);
+  if (await enforceDeviceBinding(res, deviceId, shopCode)) return;
   // Storage limit enforcement (best effort; uses last reported storageBytes)
   try {
     if (isModeA()) {
@@ -485,9 +529,10 @@ async function syncUploadRes(req, res, deviceId) {
 }
 
 // Sync delete — remove records deleted on a device (tombstones pushed by app)
-async function syncDeleteRes(req, res) {
+async function syncDeleteRes(req, res, deviceId) {
   const data = await parseJson(req);
-  const shopCode = String(data.shopCode || '').trim().toUpperCase();
+  const shopCode = normalizeShopBinding(data.shopCode || data.shop_code);
+  if (await enforceDeviceBinding(res, deviceId || req.headers['x-device-id'] || '', shopCode)) return;
   if (!shopCode) return json(res, 400, { error: 'shopCode required' });
   let removed = 0;
   if (isModeA()) {
@@ -512,7 +557,8 @@ async function syncDeleteRes(req, res) {
 
 // Sync download — device activation state
 async function syncDownloadRes(res, deviceId, shopCode) {
-  shopCode = String(shopCode||'').trim().toUpperCase();
+  shopCode = normalizeShopBinding(shopCode);
+  if (await enforceDeviceBinding(res, deviceId, shopCode)) return;
   if (isModeA()) {
     try {
       if (await isDeviceDeleted(deviceId)) {
@@ -551,8 +597,9 @@ async function syncDownloadRes(res, deviceId, shopCode) {
 }
 
 // Sync pull — all shop data for restore/merge (app joins by shop code)
-async function syncPullRes(res, shopCode) {
-  shopCode = String(shopCode||'').trim().toUpperCase();
+async function syncPullRes(res, shopCode, deviceId) {
+  shopCode = normalizeShopBinding(shopCode);
+  if (await enforceDeviceBinding(res, deviceId, shopCode)) return;
   if (!shopCode) return json(res, 400, { error: 'shopCode required' });
   if (isModeA()) {
     try {
@@ -1209,6 +1256,35 @@ async function ownerDeleteDeviceRes(req, res) {
   return json(res, 200, { ok: true, deviceId, deleted: true, deactivated: true, mode: 'B' });
 }
 
+async function ownerReleaseDeviceRes(req, res) {
+  const data = await parseJson(req);
+  const deviceId = String(data.deviceId || '').trim();
+  if (!deviceId) return json(res, 400, { error: 'deviceId required' });
+  const requested = normalizeShopBinding(data.shopCode || data.newShopCode);
+  const wantsRelease = data.release === true || !requested;
+  const newShop = wantsRelease ? '' : requested;
+  if (isModeA()) {
+    try {
+      const r = await dbQuery('SELECT shop_code FROM installations WHERE device_id = $1', [deviceId]);
+      if (!r.rows[0]) return json(res, 404, { error: 'Device not found' });
+      const previous = normalizeShopBinding(r.rows[0].shop_code);
+      if (wantsRelease) {
+        await dbQuery('UPDATE installations SET shop_code = NULL, updated_at = NOW() WHERE device_id = $1', [deviceId]);
+        await recordServerAudit('system', 'Device binding released', deviceId + (previous ? ' • was ' + previous : ''), previous);
+        return json(res, 200, { ok: true, deviceId, released: true, previousShopCode: previous, shopCode: '', mode: 'A' });
+      }
+      await dbQuery('UPDATE installations SET shop_code = $2, updated_at = NOW() WHERE device_id = $1', [deviceId, newShop]);
+      await recordServerAudit('system', 'Device binding transferred', deviceId + (previous ? ' • ' + previous + ' → ' + newShop : ' → ' + newShop), newShop);
+      return json(res, 200, { ok: true, deviceId, released: false, previousShopCode: previous, shopCode: newShop, mode: 'A' });
+    } catch (e) { console.error('ownerReleaseDevice error:', e.message); return json(res, 500, { error: e.message }); }
+  }
+  const inst = installations.get(deviceId);
+  if (!inst) return json(res, 404, { error: 'Device not found' });
+  const previous = normalizeShopBinding(inst.shopCode);
+  inst.shopCode = newShop;
+  return json(res, 200, { ok: true, deviceId, released: wantsRelease, previousShopCode: previous, shopCode: newShop, mode: 'B' });
+}
+
 async function ownerSetStorageLimitRes(req, res) {
   const data = await parseJson(req);
   const deviceId = String(data.deviceId || '').trim();
@@ -1440,8 +1516,8 @@ async function routeAsync(req, res) {
   if (path === '/api/installation' && method === 'GET') return installationGet(res, deviceId);
   if (path === '/api/sync/upload' && method === 'POST') return syncUploadRes(req, res, deviceId);
   if (path === '/api/sync/download' && method === 'GET') return syncDownloadRes(res, deviceId, parsed.searchParams.get('shopCode') || '');
-  if (path === '/api/sync/pull' && method === 'GET') return syncPullRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase());
-  if (path === '/api/sync/delete' && method === 'POST') return syncDeleteRes(req, res);
+  if (path === '/api/sync/pull' && method === 'GET') return syncPullRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase(), deviceId);
+  if (path === '/api/sync/delete' && method === 'POST') return syncDeleteRes(req, res, deviceId);
   if (path === '/api/branches/lookup' && method === 'GET') return branchLookupRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase());
   if (path === '/api/branches/first' && method === 'POST') return branchFirstRes(req, res);
   if (path === '/api/backup/export') return backupExportRes(res);
@@ -1471,6 +1547,7 @@ async function routeAsync(req, res) {
     if (path === '/api/owner/suspend-device' && method === 'POST') return ownerSuspendDeviceRes(req, res);
     if (path === '/api/owner/hide-device' && method === 'POST') return ownerHideDeviceRes(req, res);
     if (path === '/api/owner/delete-device' && method === 'POST') return ownerDeleteDeviceRes(req, res);
+    if (path === '/api/owner/release-device' && method === 'POST') return ownerReleaseDeviceRes(req, res);
     if (path === '/api/owner/set-storage-limit' && method === 'POST') return ownerSetStorageLimitRes(req, res);
     if (path === '/api/owner/storage-report') return ownerStorageReportRes(req, res);
     if (path === '/api/owner/revoke-activation' && method === 'POST') return ownerRevokeActivationRes(req, res);

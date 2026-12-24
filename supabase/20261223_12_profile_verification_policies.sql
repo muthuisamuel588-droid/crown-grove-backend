@@ -45,3 +45,9 @@ ALTER TABLE public.pos_shop_config ENABLE ROW LEVEL SECURITY;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.pos_shop_config TO anon, authenticated;
 DROP POLICY IF EXISTS "pos shop config all" ON public.pos_shop_config;
 CREATE POLICY "pos shop config all" ON public.pos_shop_config FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+-- Device ID ↔ Shop Code binding: installations.shop_code is authoritative.
+-- A device is bound to the first non-empty Shop Code it registers; switching
+-- requires Owner/System release or transfer via /api/owner/release-device.
+ALTER TABLE public.installations ADD COLUMN IF NOT EXISTS shop_code TEXT;
+ALTER TABLE public.installations ADD COLUMN IF NOT EXISTS account_role TEXT;
