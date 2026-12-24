@@ -88,6 +88,8 @@ const isModeA = () => dbConnected;
 let ownerDashboardEnabled = false;
 const users = new Map();
 const installations = new Map();
+// username -> device associations (which physical device carried an account)
+const deviceUsers = new Map(); // deviceId -> Map(username -> { shopCode, updatedAt })
 const systemTokens = new Set();
 const mpesaTransactions = new Map();
 const recoveryCodes = new Map(); // email -> {code, expiresAt}
@@ -116,7 +118,8 @@ function ensureInstallation(deviceId) {
       installationId: 'install-' + Math.random().toString(36).slice(2, 12),
       trialStart: now, trialEnd: now + 30 * 86400000, activatedUntil: 0,
       mode: 'trial', status: '30-day trial active', daysRemaining: 30, hoursRemaining: 720,
-      shopCode: '', bindingReleased: false, lastSeen: new Date().toISOString(),
+      shopCode: '', bindingReleased: false, username: '', transferredFrom: '', transferredTo: '',
+      lastSeen: new Date().toISOString(),
     });
   }
   installations.get(deviceId).lastSeen = new Date().toISOString();
@@ -177,6 +180,9 @@ function mapInstallationRow(row) {
     storageLimitBytes: row.storage_limit_bytes != null ? Number(row.storage_limit_bytes) : 0,
     appVersion: row.app_version || '',
     accountRole: row.account_role || '',
+    username: row.username || '',
+    transferredFrom: row.transferred_from || '',
+    transferredTo: row.transferred_to || '',
     lastSeen: row.last_seen_at ? new Date(Number(row.last_seen_at)).toISOString() : null,
   };
 }
@@ -338,6 +344,168 @@ async function enforceDeviceBinding(res, deviceId, shopCode) {
   return false;
 }
 
+// ---- Username ↔ Device tracking + approval-time device transfer ----
+// The device that carried a username keeps the association in pos_device_users.
+// When Admin approves a join/re-registration request for that username on a new
+// device, the old device's binding + activation (trial/monthly) transfers to the
+// new device and the old device is released/unbound.
+function normalizeAccountUsername(v) {
+  return String(v || '').trim().toLowerCase().replace(/[^a-z0-9_.-]/g, '').slice(0, 24);
+}
+function trackDeviceUserInMemory(deviceId, username, shopCode) {
+  if (!deviceId || !username) return;
+  if (!deviceUsers.has(deviceId)) deviceUsers.set(deviceId, new Map());
+  deviceUsers.get(deviceId).set(username, { shopCode: normalizeShopBinding(shopCode), updatedAt: Date.now() });
+}
+async function recordDeviceUser(deviceId, username, shopCode) {
+  if (!deviceId || !username) return;
+  if (isModeA()) {
+    try {
+      await dbQuery(
+        `INSERT INTO pos_device_users (device_id, username, shop_code, updated_at)
+         VALUES ($1,$2,$3,NOW())
+         ON CONFLICT (device_id, username) DO UPDATE SET shop_code = EXCLUDED.shop_code, updated_at = NOW()`,
+        [deviceId, username, normalizeShopBinding(shopCode) || null]);
+    } catch (e) { /* table created by bootstrap; non-fatal for older deploy */ }
+  } else {
+    trackDeviceUserInMemory(deviceId, username, shopCode);
+  }
+}
+async function findDeviceCarryingUsername(username, excludeDeviceId, shopCode) {
+  const targetShop = normalizeShopBinding(shopCode);
+  if (isModeA()) {
+    try {
+      const r = await dbQuery(
+        `SELECT i.device_id, i.shop_code, i.binding_released
+         FROM installations i
+         WHERE i.device_id <> $2
+           AND COALESCE(i.shop_code,'') <> ''
+           AND COALESCE(i.binding_released, FALSE) = FALSE
+           AND COALESCE(i.blocked, FALSE) = FALSE
+           AND COALESCE(i.account_role,'') <> 'owner'
+           AND (LOWER(COALESCE(i.username,'')) = $1
+                OR EXISTS (SELECT 1 FROM pos_device_users du WHERE du.device_id = i.device_id AND du.username = $1))
+         ORDER BY i.last_seen_at DESC NULLS LAST LIMIT 50`, [username, excludeDeviceId]);
+      for (const row of r.rows) {
+        const bound = normalizeShopBinding(row.shop_code);
+        if (!bound) continue;
+        if (targetShop && !sameShopBinding(bound, targetShop)) continue;
+        return { deviceId: row.device_id, shopCode: bound };
+      }
+    } catch (e) { console.error('findDeviceCarryingUsername error:', e.message); }
+    return null;
+  }
+  let best = null;
+  for (const [devId, inst] of installations.entries()) {
+    if (devId === excludeDeviceId) continue;
+    if (!inst || !normalizeShopBinding(inst.shopCode) || inst.bindingReleased || inst.blocked) continue;
+    if (String(inst.accountRole || '').toLowerCase() === 'owner') continue;
+    if (targetShop && !sameShopBinding(inst.shopCode, targetShop)) continue;
+    let matched = normalizeAccountUsername(inst.username) === username;
+    let ts = 0;
+    const map = deviceUsers.get(devId);
+    if (map && map.has(username)) {
+      matched = true;
+      ts = Math.max(ts, Number(map.get(username).updatedAt || 0));
+    }
+    if (!matched) continue;
+    if (!best || ts > best.ts) best = { deviceId: devId, shopCode: normalizeShopBinding(inst.shopCode), ts };
+  }
+  return best ? { deviceId: best.deviceId, shopCode: best.shopCode } : null;
+}
+async function ensureInstallationRowA(deviceId) {
+  const now = Date.now();
+  await dbQuery(
+    `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, last_seen_at)
+     VALUES ($1,$2,$3,$4,$5) ON CONFLICT (device_id) DO NOTHING`,
+    [deviceId, 'install-' + Math.random().toString(36).slice(2, 12), now, now + 30 * 86400000, now]);
+}
+async function transferDeviceForApprovedUser(username, newDeviceId, shopCode) {
+  username = normalizeAccountUsername(username);
+  newDeviceId = String(newDeviceId || '').trim();
+  shopCode = normalizeShopBinding(shopCode);
+  if (!username || !newDeviceId) return { transferred: false, reason: 'missing-device' };
+  try {
+    const old = await findDeviceCarryingUsername(username, newDeviceId, shopCode);
+    if (!old) {
+      await recordDeviceUser(newDeviceId, username, shopCode);
+      return { transferred: false, toDeviceId: newDeviceId };
+    }
+    if (isModeA()) {
+      await ensureInstallationRowA(newDeviceId);
+      const oldRes = await dbQuery('SELECT * FROM installations WHERE device_id = $1', [old.deviceId]);
+      const oldRow = oldRes.rows[0];
+      if (!oldRow) return { transferred: false, toDeviceId: newDeviceId };
+      const copyShop = normalizeShopBinding(oldRow.shop_code) || shopCode;
+      const statusLine = 'Transferred to device ' + newDeviceId;
+      await dbQuery(
+        `UPDATE installations SET
+           shop_code = $2, binding_released = FALSE,
+           trial_start = $3, trial_end = $4, activated_until = $5,
+           mode = $6, status = $7, days_remaining = $8, hours_remaining = $9,
+           account_role = 'cashier',
+           username = $10, transferred_from = $11, updated_at = NOW()
+         WHERE device_id = $1`,
+        [newDeviceId, copyShop, oldRow.trial_start, oldRow.trial_end, Number(oldRow.activated_until || 0),
+         oldRow.mode, oldRow.status, oldRow.days_remaining, oldRow.hours_remaining,
+         username, old.deviceId]);
+      await dbQuery(
+        `UPDATE installations SET
+           shop_code = NULL, binding_released = TRUE, activated_until = 0,
+           mode = 'expired', status = $2, days_remaining = 0, hours_remaining = 0,
+           username = NULL, transferred_to = $3, updated_at = NOW()
+         WHERE device_id = $1`,
+        [old.deviceId, statusLine, newDeviceId]);
+      await dbQuery('DELETE FROM pos_device_users WHERE device_id = $1 AND username = $2', [old.deviceId, username]);
+      await recordDeviceUser(newDeviceId, username, copyShop);
+      const newRes = await dbQuery('SELECT * FROM installations WHERE device_id = $1', [newDeviceId]);
+      const newRow = newRes.rows[0] || {};
+      const transfer = {
+        transferred: true, fromDeviceId: old.deviceId, toDeviceId: newDeviceId,
+        shopCode: copyShop, activatedUntil: Number(newRow.activated_until || 0),
+        mode: newRow.mode || 'trial', status: newRow.status || '',
+      };
+      await recordServerAudit('system', 'Device transferred on account approval', username + ' • ' + old.deviceId + ' → ' + newDeviceId + ' • ' + copyShop, copyShop);
+      return transfer;
+    }
+    const oldInst = installations.get(old.deviceId);
+    if (!oldInst) return { transferred: false, toDeviceId: newDeviceId };
+    const newInst = ensureInstallation(newDeviceId);
+    const copyShop = normalizeShopBinding(oldInst.shopCode) || shopCode;
+    Object.assign(newInst, {
+      shopCode: copyShop, bindingReleased: false,
+      trialStart: oldInst.trialStart, trialEnd: oldInst.trialEnd,
+      activatedUntil: Number(oldInst.activatedUntil || 0),
+      mode: oldInst.mode, status: oldInst.status,
+      daysRemaining: oldInst.daysRemaining, hoursRemaining: oldInst.hoursRemaining,
+      accountRole: 'cashier',
+      username, transferredFrom: old.deviceId,
+    });
+    oldInst.shopCode = '';
+    oldInst.bindingReleased = true;
+    oldInst.activatedUntil = 0;
+    oldInst.mode = 'expired';
+    oldInst.status = 'Transferred to device ' + newDeviceId;
+    oldInst.daysRemaining = 0;
+    oldInst.hoursRemaining = 0;
+    oldInst.username = '';
+    oldInst.transferredTo = newDeviceId;
+    const map = deviceUsers.get(old.deviceId);
+    if (map) map.delete(username);
+    trackDeviceUserInMemory(newDeviceId, username, copyShop);
+    const transfer = {
+      transferred: true, fromDeviceId: old.deviceId, toDeviceId: newDeviceId,
+      shopCode: copyShop, activatedUntil: Number(newInst.activatedUntil || 0),
+      mode: newInst.mode || 'trial', status: newInst.status || '',
+    };
+    await recordServerAudit('system', 'Device transferred on account approval', username + ' • ' + old.deviceId + ' → ' + newDeviceId + ' • ' + copyShop, copyShop);
+    return transfer;
+  } catch (e) {
+    console.error('transferDeviceForApprovedUser error:', e.message);
+    return { transferred: false, toDeviceId: newDeviceId, error: e.message };
+  }
+}
+
 // Device registration + activation state (both modes)
 let accountRoleColumnReady = false;
 async function installationPost(req, res) {
@@ -350,15 +518,20 @@ async function installationPost(req, res) {
       if (await isDeviceDeleted(deviceId)) {
         return json(res, 403, { ok:false, deleted:true, error:'This device was removed by system. Contact support.' });
       }
-      // One-time per process: ensure the account_role column exists.
+      // One-time per process: ensure the new device/account columns exist.
       if (!accountRoleColumnReady) {
         try {
           await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS account_role TEXT');
           await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS binding_released BOOLEAN NOT NULL DEFAULT FALSE');
+          await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS username TEXT');
+          await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS transferred_from TEXT');
+          await dbQuery('ALTER TABLE installations ADD COLUMN IF NOT EXISTS transferred_to TEXT');
+          await dbQuery('ALTER TABLE public.pos_profiles ADD COLUMN IF NOT EXISTS device_id TEXT');
           accountRoleColumnReady = true;
         } catch (e0) { /* retry next call */ }
       }
       const requestedShop = normalizeShopBinding(data.shopCode);
+      const requestedUsername = normalizeAccountUsername(data.username);
       const existingRow = await dbQuery('SELECT shop_code, binding_released FROM installations WHERE device_id = $1', [deviceId]);
       const existingShop = normalizeShopBinding(existingRow.rows[0] && existingRow.rows[0].shop_code);
       if (existingShop && requestedShop && !sameShopBinding(existingShop, requestedShop)) {
@@ -366,15 +539,17 @@ async function installationPost(req, res) {
         return json(res, 409, { ok: false, code: 'DEVICE_BOUND', boundShopCode: existingShop, error: 'This device is locked to Shop Code ' + existingShop + '. Only the Owner/System can release or transfer it.' });
       }
       const effectiveShop = existingShop || requestedShop || null;
+      const trackedUsername = effectiveShop && requestedUsername ? requestedUsername : null;
       await dbQuery(
-        `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, activated_until, mode, status, days_remaining, hours_remaining, last_seen_at, shop_code, app_version, account_role)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        `INSERT INTO installations (device_id, installation_id, trial_start, trial_end, activated_until, mode, status, days_remaining, hours_remaining, last_seen_at, shop_code, app_version, account_role, username)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
          ON CONFLICT (device_id) DO UPDATE SET
            last_seen_at = EXCLUDED.last_seen_at,
            shop_code = CASE WHEN installations.shop_code IS NOT NULL AND installations.shop_code <> '' THEN installations.shop_code ELSE NULLIF(EXCLUDED.shop_code,'') END,
            binding_released = CASE WHEN COALESCE(NULLIF(installations.shop_code,''), NULLIF(EXCLUDED.shop_code,'')) IS NOT NULL THEN FALSE ELSE installations.binding_released END,
            app_version = EXCLUDED.app_version,
            account_role = COALESCE(EXCLUDED.account_role, installations.account_role),
+           username = COALESCE(EXCLUDED.username, installations.username),
            -- A device re-registering with stale local state must never wipe a
            -- remotely applied activation. Only refresh state while still in trial.
            mode = CASE WHEN installations.blocked THEN installations.mode
@@ -389,8 +564,10 @@ async function installationPost(req, res) {
          data.trialStart || now, data.trialEnd || (now + 30 * 86400000),
          data.activatedUntil || 0, data.mode || 'trial', data.status || '30-day trial active',
          data.daysRemaining != null ? data.daysRemaining : 30, data.hoursRemaining != null ? data.hoursRemaining : 720,
-         now, effectiveShop, data.appVersion || '1.7.1', String(data.accountRole||'').trim().toLowerCase() || null]
+         now, effectiveShop, data.appVersion || '1.7.1', String(data.accountRole||'').trim().toLowerCase() || null,
+         trackedUsername]
       );
+      if (effectiveShop && requestedUsername) await recordDeviceUser(deviceId, requestedUsername, effectiveShop);
       // best-effort storage reporting (columns may not exist yet)
       if (data.storageBytes != null && Number.isFinite(Number(data.storageBytes))) {
         try { await dbQuery('UPDATE installations SET storage_bytes = $2, updated_at = NOW() WHERE device_id = $1', [deviceId, Number(data.storageBytes)]); } catch(e2) { /* column may not exist */ }
@@ -424,12 +601,19 @@ async function installationPost(req, res) {
 
   const inst = ensureInstallation(deviceId);
   const reqShopB = normalizeShopBinding(data.shopCode);
+  const requestedUsernameB = normalizeAccountUsername(data.username);
   const existingShopB = normalizeShopBinding(inst.shopCode);
   if (existingShopB && reqShopB && !sameShopBinding(existingShopB, reqShopB)) {
     await recordServerAudit('system', 'Device shop switch blocked', deviceId + ' attempted ' + reqShopB + ' • device locked to ' + existingShopB, existingShopB);
     return json(res, 409, { ok: false, code: 'DEVICE_BOUND', boundShopCode: existingShopB, error: 'This device is locked to Shop Code ' + existingShopB + '. Only the Owner/System can release or transfer it.' });
   }
   if (reqShopB) { inst.shopCode = existingShopB || reqShopB; inst.bindingReleased = false; }
+  if (data.accountRole) inst.accountRole = String(data.accountRole).trim().toLowerCase();
+  const boundShopB = normalizeShopBinding(inst.shopCode);
+  if (boundShopB && requestedUsernameB) {
+    inst.username = requestedUsernameB;
+    trackDeviceUserInMemory(deviceId, requestedUsernameB, boundShopB);
+  }
   if (data.mode) inst.mode = data.mode;
   if (data.storageBytes != null && Number.isFinite(Number(data.storageBytes))) inst.storageBytes = Number(data.storageBytes);
   const daysLeft = Math.max(0, Math.ceil((inst.trialEnd - now) / 86400000));
@@ -516,16 +700,17 @@ async function syncUploadRes(req, res, deviceId) {
       }
       for (const u of (data.users || data.profiles || [])) {
         await dbQuery(
-          `INSERT INTO pos_profiles (id, username, display_name, role, active, permissions, phone, email, provider, shop_code, shop_name, password_hash)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+          `INSERT INTO pos_profiles (id, username, display_name, role, active, permissions, phone, email, provider, shop_code, shop_name, password_hash, device_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
            ON CONFLICT (id) DO UPDATE SET username=EXCLUDED.username, display_name=EXCLUDED.display_name,
              role=EXCLUDED.role, active=EXCLUDED.active, permissions=EXCLUDED.permissions, phone=EXCLUDED.phone,
              email=EXCLUDED.email, provider=EXCLUDED.provider, shop_code=EXCLUDED.shop_code,
              shop_name=COALESCE(NULLIF(EXCLUDED.shop_name,''), pos_profiles.shop_name),
-             password_hash=COALESCE(NULLIF(EXCLUDED.password_hash,''), pos_profiles.password_hash), synced_at=NOW()`,
+             password_hash=COALESCE(NULLIF(EXCLUDED.password_hash,''), pos_profiles.password_hash),
+             device_id=COALESCE(NULLIF(EXCLUDED.device_id,''), pos_profiles.device_id), synced_at=NOW()`,
           [u.id, u.username, u.display_name || u.username, u.role || 'cashier', u.active !== false,
            JSON.stringify(u.permissions || {}), u.phone || '', u.email || '', u.provider || 'email', u.shop_code || shopCode, u.shop_name || '',
-           u.password_hash || '']);
+           u.password_hash || '', u.device_id || '']);
         merged.profiles++;
       }
       return json(res, 200, { ok: true, serverStateEpoch: Date.now(), merged, mode: 'A' });
@@ -617,7 +802,7 @@ async function syncPullRes(res, shopCode, deviceId) {
       const sales = await dbQuery('SELECT id, receipt_no, device_id, shop_code, shop_name, date, category_id, category_name, status, cashier, customer_name, customer_phone, payment, subtotal, vat, discount, total, points_earned, points_redeemed, items FROM pos_sales WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
       const expenses = await dbQuery('SELECT id, device_id, shop_code, shop_name, date, description, category, amount, created_by FROM pos_expenses WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
       const creditPayments = await dbQuery('SELECT id, sale_id, receipt_no, customer_name, customer_phone, amount, date, recorded_by, shop_code, shop_name FROM pos_credit_payments WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
-      const profiles = await dbQuery('SELECT id, username, display_name, role, active, permissions, phone, email, provider, shop_code, shop_name, password_hash FROM pos_profiles WHERE shop_code = $1', [shopCode]);
+      const profiles = await dbQuery('SELECT id, username, display_name, role, active, permissions, phone, email, provider, shop_code, shop_name, password_hash, device_id FROM pos_profiles WHERE shop_code = $1', [shopCode]);
       const found = !!(shop.rows[0] || products.rows.length || sales.rows.length || expenses.rows.length || creditPayments.rows.length || profiles.rows.length);
       return json(res, 200, {
         ok: true, found, mode: 'A', shop: shop.rows[0] ? mapShopRow(shop.rows[0]) : { shopCode },
@@ -843,23 +1028,83 @@ async function ownerVerifyUserRes(req, res) {
   const username = String(data.username || '').trim().toLowerCase();
   const shopCode = String(data.shopCode || '').trim().toUpperCase();
   const active = data.active !== false;
+  const requestedDeviceId = String(data.deviceId || '').trim();
   if (!id && !username) return json(res, 400, { error: 'id or username required' });
   if (isModeA()) {
     try {
-      const r = id
-        ? await dbQuery('UPDATE pos_profiles SET active=$2, synced_at=NOW() WHERE id=$1 RETURNING id, username, shop_code, active', [id, active])
-        : await dbQuery(`UPDATE pos_profiles SET active=$3, synced_at=NOW()
-                         WHERE username=$1 AND ($2 = '' OR shop_code=$2) RETURNING id, username, shop_code, active`,
-                        [username, shopCode, active]);
-      if (!r.rows[0]) return json(res, 404, { error: 'User not found' });
-      await recordServerAudit('system', active ? 'Cashier account verified' : 'Cashier account suspended', r.rows[0].username + ' • ' + (r.rows[0].shop_code || ''));
-      return json(res, 200, { ok: true, user: r.rows[0], mode: 'A' });
+      const profRes = id
+        ? await dbQuery('SELECT id, username, display_name, role, shop_code, device_id, password_hash FROM pos_profiles WHERE id = $1', [id])
+        : await dbQuery(`SELECT id, username, display_name, role, shop_code, device_id, password_hash FROM pos_profiles
+                         WHERE username = $1 AND ($2 = '' OR shop_code = $2)
+                         ORDER BY active DESC, synced_at DESC NULLS LAST LIMIT 1`, [username, shopCode]);
+      const prof = profRes.rows[0];
+      if (!prof) return json(res, 404, { error: 'User not found' });
+      const isStaff = ['cashier', 'manager'].includes(String(prof.role || 'cashier').toLowerCase());
+      const newDeviceId = String(prof.device_id || requestedDeviceId || '').trim();
+      let userRow = null;
+      let transfer = { transferred: false, toDeviceId: newDeviceId };
+      if (active && isStaff) {
+        // A returning username on a new device posts a PENDING duplicate row so
+        // the active account stays untouched until Admin approves. Fold the
+        // pending row into the canonical profile now (keeping its id/password
+        // update) and remove any stale duplicates for that username+shop.
+        const canonRes = await dbQuery(
+          `SELECT id FROM pos_profiles
+           WHERE id <> $1 AND LOWER(username) = LOWER($2)
+             AND COALESCE(shop_code,'') = COALESCE($3,'')
+           ORDER BY active DESC, synced_at ASC NULLS LAST
+           LIMIT 1`, [prof.id, prof.username, prof.shop_code || '']);
+        if (canonRes.rows[0]) {
+          const canonId = canonRes.rows[0].id;
+          await dbQuery(
+            `UPDATE pos_profiles SET active = TRUE,
+               password_hash = COALESCE(NULLIF($2,''), password_hash),
+               display_name = COALESCE(NULLIF($3,''), display_name),
+               device_id = COALESCE(NULLIF($4,''), device_id),
+               synced_at = NOW()
+             WHERE id = $1`,
+            [canonId, prof.password_hash || '', prof.display_name || '', newDeviceId]);
+          await dbQuery(
+            `DELETE FROM pos_profiles
+             WHERE id <> $1 AND LOWER(username) = LOWER($2)
+               AND COALESCE(shop_code,'') = COALESCE($3,'')`,
+            [canonId, prof.username, prof.shop_code || '']);
+          const r = await dbQuery('SELECT id, username, shop_code, active FROM pos_profiles WHERE id = $1', [canonId]);
+          userRow = r.rows[0];
+        } else {
+          const r = await dbQuery(
+            'UPDATE pos_profiles SET active = TRUE, synced_at = NOW() WHERE id = $1 RETURNING id, username, shop_code, active',
+            [prof.id]);
+          userRow = r.rows[0];
+        }
+        if (!userRow) return json(res, 404, { error: 'User not found' });
+        transfer = await transferDeviceForApprovedUser(userRow.username, newDeviceId, userRow.shop_code || shopCode);
+      } else {
+        const r = await dbQuery(
+          'UPDATE pos_profiles SET active = $2, synced_at = NOW() WHERE id = $1 RETURNING id, username, shop_code, active',
+          [prof.id, active]);
+        userRow = r.rows[0];
+        if (!userRow) return json(res, 404, { error: 'User not found' });
+      }
+      await recordServerAudit('system',
+        active ? 'Cashier account verified' : 'Cashier account suspended',
+        userRow.username + ' • ' + (userRow.shop_code || '') +
+          (transfer && transfer.transferred ? ' • device transferred ' + transfer.fromDeviceId + ' → ' + transfer.toDeviceId : ''));
+      return json(res, 200, { ok: true, user: userRow, transfer, mode: 'A' });
     } catch (e) { console.error('verifyUser error:', e.message); return json(res, 500, { error: e.message }); }
   }
-  const u = users.get(username);
+  let u = null;
+  if (id) {
+    for (const candidate of users.values()) { if (String(candidate.id || '') === id) { u = candidate; break; } }
+  }
+  if (!u && username) u = users.get(username);
   if (!u) return json(res, 404, { error: 'User not found' });
   u.active = active;
-  return json(res, 200, { ok: true, username, active, mode: 'B' });
+  let transfer = { transferred: false, toDeviceId: requestedDeviceId };
+  if (active && ['cashier', 'manager'].includes(String(u.role || 'cashier').toLowerCase())) {
+    transfer = await transferDeviceForApprovedUser(u.username, u.deviceId || requestedDeviceId, u.shopCode || shopCode);
+  }
+  return json(res, 200, { ok: true, user: { id: u.id, username: u.username, role: u.role, active: u.active, shop_code: u.shopCode || '' }, username: u.username, active: u.active, transfer, mode: 'B' });
 }
 
 async function ownerDeleteUserRes(req, res) {
@@ -1465,6 +1710,19 @@ async function ensureCloudSyncGrants(){
   try{
     await dbQuery('GRANT SELECT, INSERT, UPDATE, DELETE ON public.pos_profiles, public.pos_products, public.pos_sales, public.pos_expenses, public.pos_credit_payments TO anon, authenticated');
     await dbQuery('ALTER TABLE public.installations ADD COLUMN IF NOT EXISTS binding_released BOOLEAN NOT NULL DEFAULT FALSE');
+    await dbQuery('ALTER TABLE public.installations ADD COLUMN IF NOT EXISTS username TEXT');
+    await dbQuery('ALTER TABLE public.installations ADD COLUMN IF NOT EXISTS transferred_from TEXT');
+    await dbQuery('ALTER TABLE public.installations ADD COLUMN IF NOT EXISTS transferred_to TEXT');
+    await dbQuery('ALTER TABLE public.pos_profiles ADD COLUMN IF NOT EXISTS device_id TEXT');
+    await dbQuery(`CREATE TABLE IF NOT EXISTS public.pos_device_users (
+      device_id TEXT NOT NULL,
+      username TEXT NOT NULL,
+      shop_code TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (device_id, username)
+    )`);
+    await dbQuery('CREATE INDEX IF NOT EXISTS pos_device_users_username_idx ON public.pos_device_users(username)');
+    await dbQuery('ALTER TABLE public.pos_device_users ENABLE ROW LEVEL SECURITY');
     await dbQuery(`CREATE TABLE IF NOT EXISTS public.pos_shop_config (
       shop_code TEXT PRIMARY KEY,
       shops JSONB NOT NULL DEFAULT '[]'::jsonb,
