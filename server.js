@@ -244,7 +244,7 @@ async function sendEmailCode(email, code) {
 // ---------------- Endpoint handlers ----------------
 function healthRes(res) {
   json(res, 200, {
-    status: 'ok', version: '1.7.0',
+    status: 'ok', version: '1.7.1',
     sync: 'feature-flag-offline-by-default',
     mode: isModeA() ? 'Mode A (database-backed)' : 'Mode B (demo/in-memory)',
     ownerDashboard: ownerDashboardEnabled,
@@ -254,9 +254,9 @@ function healthRes(res) {
 // Latest Android app build — devices compare against their APP_VERSION and
 // show an update notice in Settings when they differ.
 const LATEST_APK = {
-  latest: '1.7.0',
+  latest: '1.7.1',
   minVersion: '1.6.1',
-  notes: 'Activation sync, account recovery, join confirmation, correct version.',
+  notes: 'Working-shop scoped sales and staff shop switching, scanner upgrades and device binding.',
 };
 function versionRes(res) {
   json(res, 200, { ok: true, ...LATEST_APK, serverTime: Date.now() });
