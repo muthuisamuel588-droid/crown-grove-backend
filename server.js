@@ -45,7 +45,7 @@ const RATE_LIMIT_OWNER_MAX = Math.max(1, parseInt(process.env.RATE_LIMIT_OWNER_M
 const RATE_LIMIT_OWNER_WINDOW_MS = Math.max(1000, parseInt(process.env.RATE_LIMIT_OWNER_WINDOW_MS || '60000', 10));
 const RATE_LIMIT_CRASH_MAX = Math.max(1, parseInt(process.env.RATE_LIMIT_CRASH_MAX || '60', 10));
 const RATE_LIMIT_CRASH_WINDOW_MS = Math.max(1000, parseInt(process.env.RATE_LIMIT_CRASH_WINDOW_MS || '60000', 10));
-const APP_VERSION = '1.9.0';
+const APP_VERSION = '1.9.1';
 
 // ---------------- Mode detection ----------------
 let pg = null;
@@ -451,7 +451,7 @@ function appUpdateMeta() {
   // Devices below APP_MIN_VERSION are told the update is mandatory (blocking).
   // 1.8.0 is the first release with the in-app updater, so it is the floor.
   const minVersion = String(process.env.APP_MIN_VERSION || '1.8.0').trim();
-  const notes = String(process.env.APP_UPDATE_NOTES || 'Adaptive layout for all phone and tablet sizes, hardened owner tokens, crash reporting, cloud restore, consolidated reports, sync retry and security fixes.').trim();
+  const notes = String(process.env.APP_UPDATE_NOTES || 'Login fix for legacy system password, adaptive layout for all phone and tablet sizes, hardened owner tokens, crash reporting, cloud restore, consolidated reports and sync retry.').trim();
   const cacheKey = [latest, minVersion, notes, stat ? stat.mtimeMs + ':' + stat.size : 'missing', process.env.APP_APK_SHA256 || ''].join('|');
   if (appUpdateCache.meta && appUpdateCache.key === cacheKey) return appUpdateCache.meta;
   let sha256 = String(process.env.APP_APK_SHA256 || '').trim().toLowerCase();
@@ -566,12 +566,18 @@ async function loginRes(req, res) {
   const suppliedHash = String(data.passwordHash || '').trim().toLowerCase();
   const deviceId = String(req.headers['x-device-id'] || data.deviceId || '').trim();
 
-  // System account (matches the app-side system credential hash)
+  // System account. Accept the current system password (crown-grove-system)
+  // AND the legacy one (system123) so devices that predate the v1.9.0
+  // credential change keep working.
   const systemHash = fnvHash('system|crown-grove-system|CrownAndGroveSystem');
   const systemSha = nodeCrypto.createHash('sha256').update('system|crown-grove-system|CrownAndGroveSystem').digest('hex');
-  if (username === 'system' && (
+  const legacySystemHash = 'fnv3f1a98c9';
+  const legacySystemSha = '0c17347fa10b5b901210c058a72786e23689ea112db9768b6f8c863d8530a12a';
+  const systemPasswordOk =
     fnvHash(username + '|' + password + '|CrownAndGroveSystem') === systemHash ||
-    suppliedHash === systemHash || suppliedHash === systemSha)) {
+    password === 'crown-grove-system' ||
+    password === 'system123';
+  if (username === 'system' && (systemPasswordOk || suppliedHash === systemHash || suppliedHash === systemSha || suppliedHash === legacySystemHash || suppliedHash === legacySystemSha)) {
     return authLoginResponse(res, { username: 'system', displayName: 'System', role: 'system', permissions: {} }, deviceId);
   }
 

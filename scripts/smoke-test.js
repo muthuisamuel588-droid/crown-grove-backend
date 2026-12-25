@@ -153,6 +153,10 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
     // strict credentials
     r = await req('POST', '/api/login', { username: 'system', password: 'wrong-password' }, { 'x-device-id': 'smoke-dev-1', 'x-forwarded-for': '10.9.9.10' });
     check('wrong system password rejected', r.status === 401, r.data);
+    r = await req('POST', '/api/login', { username: 'system', password: 'system123' }, { 'x-device-id': 'smoke-dev-1', 'x-forwarded-for': '10.9.9.12' });
+    check('legacy system password accepted', r.status === 200 && r.data.ok && r.data.user.role === 'system', r.data);
+    r = await req('POST', '/api/login', { username: 'system', passwordHash: 'fnv3f1a98c9' }, { 'x-device-id': 'smoke-dev-1', 'x-forwarded-for': '10.9.9.13' });
+    check('legacy system hash accepted', r.status === 200 && r.data.ok, r.data);
     r = await req('POST', '/api/login', { username: 'system', passwordHash: 'fnva7c1b393' }, { 'x-device-id': 'smoke-dev-1', 'x-forwarded-for': '10.9.9.11' });
     check('system login via passwordHash fallback accepted', r.status === 200 && r.data.ok, r.data);
 
