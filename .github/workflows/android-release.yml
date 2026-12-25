@@ -1,0 +1,97 @@
+name: Android APK build & publish
+
+# Builds and signs the Android APK from source and publishes it to
+# releases/CrownAndGrovePOS.apk (served by /api/app/download).
+#
+# The Android project is kept alongside the backend in the main workspace.
+# To run this workflow in GitHub Actions, either:
+#   - add the android project under `android/` in this repo, or
+#   - set repository secrets ANDROID_REPO (owner/name) and
+#     ANDROID_REPO_TOKEN (read access token), and optionally
+#     ANDROID_REPO_REF (branch, default main).
+#
+# Required signing secrets:
+#   KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+#
+# Required to push the updated APK back to the repository:
+#   A push uses the default GITHUB_TOKEN with contents: write below.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Commit the rebuilt APK back to the repo
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout backend repo
+        uses: actions/checkout@v4
+
+      - name: Locate Android sources
+        id: android
+        env:
+          ANDROID_REPO: ${{ secrets.ANDROID_REPO }}
+          ANDROID_REPO_TOKEN: ${{ secrets.ANDROID_REPO_TOKEN }}
+          ANDROID_REPO_REF: ${{ secrets.ANDROID_REPO_REF }}
+        run: |
+          set -e
+          if [ -d "android/app/src/main" ]; then
+            echo "dir=$PWD/android" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -d "../crown-grove-pos-android/app/src/main" ]; then
+            echo "dir=$(cd ../crown-grove-pos-android && pwd)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$ANDROID_REPO" ] && [ -n "$ANDROID_REPO_TOKEN" ]; then
+            REF="${ANDROID_REPO_REF:-main}"
+            git clone --depth 1 --branch "$REF" "https://x-access-token:${ANDROID_REPO_TOKEN}@github.com/${ANDROID_REPO}.git" "$RUNNER_TEMP/crown-grove-pos-android"
+            echo "dir=$RUNNER_TEMP/crown-grove-pos-android" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::Android sources not found. Add the android project under ./android or configure ANDROID_REPO/ANDROID_REPO_TOKEN secrets."
+          exit 1
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK tools
+        uses: android-actions/setup-android@v3
+
+      - name: Build + sign APK
+        env:
+          ANDROID_DIR: ${{ steps.android.outputs.dir }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: bash scripts/build-android-release.sh
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrownAndGrovePOS-apk
+          path: releases/CrownAndGrovePOS.apk
+          if-no-files-found: error
+
+      - name: Commit published APK
+        if: ${{ inputs.publish }}
+        run: |
+          if [ -z "$(git status --porcelain releases/CrownAndGrovePOS.apk)" ]; then
+            echo "APK unchanged; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add releases/CrownAndGrovePOS.apk
+          git commit -m "Publish signed Android APK"
+          git push

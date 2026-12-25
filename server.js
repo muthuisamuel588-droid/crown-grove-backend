@@ -31,10 +31,21 @@ const SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY || '';
 const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
 const BREVO_API_KEY = process.env.BREVO_API_KEY || '';
 const EMAIL_FROM = process.env.EMAIL_FROM || 'Crown & Grove <onboarding@resend.dev>';
-// One-way system credential the offline app already carries (WebView fallback hash).
-// Accepted as an alternative to a bearer token so the app can reach owner endpoints
-// without shipping a plaintext password. Matches app's fallbackHash(...) check.
-const SYSTEM_HASH = 'fnv3f1a98c9';
+// Security hardening: owner/admin endpoints no longer accept a static shared
+// hash. Clients must sign in via /api/login (or /api/auth/token) and receive a
+// signed, expiring access token + refresh token bound to their device.
+// Set AUTH_TOKEN_SECRET in production so tokens remain valid across restarts.
+const AUTH_TOKEN_SECRET = process.env.AUTH_TOKEN_SECRET || nodeCrypto.randomBytes(32).toString('hex');
+const ACCESS_TOKEN_TTL_MS = Math.max(1, parseInt(process.env.AUTH_TOKEN_TTL_MINUTES || '120', 10)) * 60000;
+const REFRESH_TOKEN_TTL_MS = Math.max(1, parseInt(process.env.AUTH_REFRESH_DAYS || '30', 10)) * 86400000;
+const HARDENED_RLS = process.env.HARDENED_RLS === '1';
+const RATE_LIMIT_AUTH_MAX = Math.max(1, parseInt(process.env.RATE_LIMIT_AUTH_MAX || '15', 10));
+const RATE_LIMIT_AUTH_WINDOW_MS = Math.max(1000, parseInt(process.env.RATE_LIMIT_AUTH_WINDOW_MS || '300000', 10));
+const RATE_LIMIT_OWNER_MAX = Math.max(1, parseInt(process.env.RATE_LIMIT_OWNER_MAX || '120', 10));
+const RATE_LIMIT_OWNER_WINDOW_MS = Math.max(1000, parseInt(process.env.RATE_LIMIT_OWNER_WINDOW_MS || '60000', 10));
+const RATE_LIMIT_CRASH_MAX = Math.max(1, parseInt(process.env.RATE_LIMIT_CRASH_MAX || '60', 10));
+const RATE_LIMIT_CRASH_WINDOW_MS = Math.max(1000, parseInt(process.env.RATE_LIMIT_CRASH_WINDOW_MS || '60000', 10));
+const APP_VERSION = '1.9.0';
 
 // ---------------- Mode detection ----------------
 let pg = null;
@@ -93,9 +104,16 @@ const users = new Map();
 const installations = new Map();
 // username -> device associations (which physical device carried an account)
 const deviceUsers = new Map(); // deviceId -> Map(username -> { shopCode, updatedAt })
-const systemTokens = new Set();
+const authRefreshTokens = new Map(); // jti -> token payload (active refresh tokens)
+const revokedTokenIds = new Map(); // jti -> expiresAt
+const rateBuckets = new Map(); // bucket:ip -> { count, resetAt }
+const crashStore = []; // Mode B crash reports
+const etimsExports = []; // Mode B eTIMS export queue
 const mpesaTransactions = new Map();
 const recoveryCodes = new Map(); // email -> {code, expiresAt}
+let authTableReady = false;
+let crashTableReady = false;
+let etimsTableReady = false;
 let nextIdCounter = 1;
 function nextId(prefix) { return prefix + (nextIdCounter++); }
 
@@ -149,18 +167,170 @@ function bearerToken(req) {
   const h = req.headers['authorization'] || '';
   return h.startsWith('Bearer ') ? h.slice(7) : (req.headers['x-system-token'] || '');
 }
-function requireSystem(req, res) {
-  if (systemTokens.has(bearerToken(req))) return true;
-  // The offline app proves system status with the one-way hash it already stores;
-  // no plaintext system password is ever sent by the app.
-  if ((req.headers['x-system-hash'] || '') === SYSTEM_HASH) return true;
-  json(res, 401, { error: 'System authorisation required. Sign in as system to access owner endpoints.' });
-  return false;
+function base64UrlEncode(value) {
+  const buf = Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8');
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
-function issueSystemToken() {
-  const token = 'sys-' + fnvHash('system|' + Date.now() + '|' + Math.random());
-  systemTokens.add(token);
-  return token;
+function base64UrlDecode(value) {
+  return Buffer.from(String(value || '').replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+}
+function signTokenBody(body) {
+  return base64UrlEncode(nodeCrypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(body).digest());
+}
+async function ensureAuthTableA() {
+  if (authTableReady || !isModeA()) return;
+  try {
+    await dbQuery(`CREATE TABLE IF NOT EXISTS public.pos_auth_tokens (
+      jti TEXT PRIMARY KEY,
+      username TEXT,
+      role TEXT,
+      device_id TEXT,
+      kind TEXT,
+      issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ,
+      revoked BOOLEAN NOT NULL DEFAULT FALSE,
+      revoked_at TIMESTAMPTZ
+    )`);
+    await dbQuery('ALTER TABLE public.pos_auth_tokens ENABLE ROW LEVEL SECURITY');
+    authTableReady = true;
+  } catch (e) { console.error('ensureAuthTableA:', e.message); }
+}
+async function persistAuthToken(payload) {
+  if (!isModeA()) return;
+  try {
+    await ensureAuthTableA();
+    await dbQuery(
+      `INSERT INTO public.pos_auth_tokens (jti, username, role, device_id, kind, expires_at, revoked)
+       VALUES ($1,$2,$3,$4,$5,to_timestamp($6/1000.0),FALSE)
+       ON CONFLICT (jti) DO NOTHING`,
+      [payload.jti, payload.sub, payload.role, payload.deviceId || '', payload.kind, payload.exp]);
+  } catch (e) { /* token remains valid in-memory; non-fatal */ }
+}
+async function revokeTokenPayload(payload) {
+  if (!payload || !payload.jti) return;
+  revokedTokenIds.set(payload.jti, Number(payload.exp) || (Date.now() + REFRESH_TOKEN_TTL_MS));
+  authRefreshTokens.delete(payload.jti);
+  if (isModeA()) {
+    try {
+      await ensureAuthTableA();
+      await dbQuery('UPDATE public.pos_auth_tokens SET revoked = TRUE, revoked_at = NOW() WHERE jti = $1', [payload.jti]);
+    } catch (e) { /* non-fatal */ }
+  }
+}
+function makeAuthToken(user, deviceId, kind) {
+  const now = Date.now();
+  const ttl = kind === 'refresh' ? REFRESH_TOKEN_TTL_MS : ACCESS_TOKEN_TTL_MS;
+  const payload = {
+    sub: String((user && user.username) || '').trim().toLowerCase(),
+    role: String((user && user.role) || 'cashier').trim().toLowerCase(),
+    deviceId: String(deviceId || '').trim(),
+    kind: kind === 'refresh' ? 'refresh' : 'access',
+    jti: nodeCrypto.randomBytes(16).toString('hex'),
+    iat: now,
+    exp: now + ttl,
+  };
+  const body = base64UrlEncode(JSON.stringify(payload));
+  return { token: 'cg1.' + body + '.' + signTokenBody(body), payload };
+}
+async function issueTokenPair(user, deviceId) {
+  const access = makeAuthToken(user, deviceId, 'access');
+  const refresh = makeAuthToken(user, deviceId, 'refresh');
+  authRefreshTokens.set(refresh.payload.jti, refresh.payload);
+  await persistAuthToken(access.payload);
+  await persistAuthToken(refresh.payload);
+  return {
+    token: access.token,
+    accessToken: access.token,
+    refreshToken: refresh.token,
+    tokenType: 'Bearer',
+    expiresAt: access.payload.exp,
+    refreshExpiresAt: refresh.payload.exp,
+    deviceId: access.payload.deviceId || '',
+  };
+}
+function verifySignedToken(rawToken) {
+  if (!rawToken || typeof rawToken !== 'string') return null;
+  const raw = rawToken.startsWith('Bearer ') ? rawToken.slice(7) : rawToken;
+  const parts = raw.split('.');
+  if (parts.length !== 3 || parts[0] !== 'cg1') return null;
+  const expected = signTokenBody(parts[1]);
+  if (parts[2].length !== expected.length) return null;
+  try {
+    if (!nodeCrypto.timingSafeEqual(Buffer.from(parts[2]), Buffer.from(expected))) return null;
+  } catch (e) { return null; }
+  let payload = null;
+  try { payload = JSON.parse(base64UrlDecode(parts[1])); } catch (e) { return null; }
+  if (!payload || !payload.sub || !payload.jti || !payload.exp) return null;
+  if (Date.now() >= Number(payload.exp)) return null;
+  return payload;
+}
+async function resolveAuthToken(token) {
+  const payload = verifySignedToken(token);
+  if (!payload) return null;
+  if (revokedTokenIds.has(payload.jti)) return null;
+  if (payload.kind === 'refresh') {
+    if (!authRefreshTokens.has(payload.jti)) {
+      if (!isModeA()) return null;
+      try {
+        await ensureAuthTableA();
+        const r = await dbQuery('SELECT revoked, expires_at FROM public.pos_auth_tokens WHERE jti = $1', [payload.jti]);
+        if (!r.rows[0] || r.rows[0].revoked === true) return null;
+      } catch (e) { return null; }
+    }
+  } else if (isModeA()) {
+    try {
+      await ensureAuthTableA();
+      const r = await dbQuery('SELECT revoked FROM public.pos_auth_tokens WHERE jti = $1', [payload.jti]);
+      if (r.rows[0] && r.rows[0].revoked === true) return null;
+    } catch (e) { /* fail open for signature-valid token when table unavailable */ }
+  }
+  return payload;
+}
+async function requireSystem(req, res) {
+  const payload = await resolveAuthToken(bearerToken(req));
+  if (!payload || payload.kind === 'refresh' || !['system', 'admin', 'owner'].includes(String(payload.role || '').toLowerCase())) {
+    json(res, 401, { error: 'Admin/Owner authorisation required. Sign in to obtain a valid token.', code: 'AUTH_REQUIRED' });
+    return false;
+  }
+  const headerDevice = String(req.headers['x-device-id'] || '').trim();
+  if (payload.deviceId && headerDevice !== payload.deviceId) {
+    json(res, 401, { error: 'This token is bound to a different device.', code: 'DEVICE_MISMATCH' });
+    return false;
+  }
+  req._auth = payload;
+  return true;
+}
+function rateLimit(req, res, bucket) {
+  const cfg = bucket === 'auth'
+    ? { max: RATE_LIMIT_AUTH_MAX, windowMs: RATE_LIMIT_AUTH_WINDOW_MS }
+    : bucket === 'crash'
+      ? { max: RATE_LIMIT_CRASH_MAX, windowMs: RATE_LIMIT_CRASH_WINDOW_MS }
+      : { max: RATE_LIMIT_OWNER_MAX, windowMs: RATE_LIMIT_OWNER_WINDOW_MS };
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip = forwarded || (req.socket && req.socket.remoteAddress) || 'unknown';
+  if (rateBuckets.size > 5000) {
+    const now0 = Date.now();
+    for (const [k, v] of rateBuckets.entries()) if (v.resetAt <= now0) rateBuckets.delete(k);
+  }
+  const key = bucket + ':' + ip;
+  const now = Date.now();
+  let entry = rateBuckets.get(key);
+  if (!entry || now >= entry.resetAt) {
+    entry = { count: 0, resetAt: now + cfg.windowMs };
+    rateBuckets.set(key, entry);
+  }
+  entry.count++;
+  const remaining = Math.max(0, cfg.max - entry.count);
+  res.setHeader('X-RateLimit-Limit', String(cfg.max));
+  res.setHeader('X-RateLimit-Remaining', String(remaining));
+  res.setHeader('X-RateLimit-Reset', String(Math.ceil(entry.resetAt / 1000)));
+  if (entry.count > cfg.max) {
+    const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfter));
+    json(res, 429, { ok: false, error: 'Too many requests. Please wait ' + retryAfter + ' second(s) and try again.', code: 'RATE_LIMITED', retryAfter });
+    return false;
+  }
+  return true;
 }
 function mapInstallationRow(row) {
   return {
@@ -254,7 +424,7 @@ async function sendEmailCode(email, code) {
 // ---------------- Endpoint handlers ----------------
 function healthRes(res) {
   json(res, 200, {
-    status: 'ok', version: '1.8.0',
+    status: 'ok', version: APP_VERSION,
     sync: 'feature-flag-offline-by-default',
     mode: isModeA() ? 'Mode A (database-backed)' : 'Mode B (demo/in-memory)',
     ownerDashboard: ownerDashboardEnabled,
@@ -267,12 +437,21 @@ function healthRes(res) {
 // changing code (APP_LATEST_VERSION, APP_MIN_VERSION, APP_UPDATE_NOTES, APP_APK_SHA256).
 const APP_UPDATE_APK_PATH = nodePath.join(__dirname, 'releases', 'CrownAndGrovePOS.apk');
 let appUpdateCache = { key: '', meta: null };
+function compareVersions(a, b) {
+  const pa = String(a || '').split('.').map(n => parseInt(n, 10) || 0);
+  const pb = String(b || '').split('.').map(n => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d > 0 ? 1 : -1; }
+  return 0;
+}
 function appUpdateMeta() {
   let stat = null;
   try { stat = nodeFs.statSync(APP_UPDATE_APK_PATH); } catch (e) { stat = null; }
-  const latest = String(process.env.APP_LATEST_VERSION || '1.8.0').trim();
-  const minVersion = String(process.env.APP_MIN_VERSION || '1.6.1').trim();
-  const notes = String(process.env.APP_UPDATE_NOTES || 'In-app remote updates, shop-scoped staff verification and security fixes.').trim();
+  const latest = String(process.env.APP_LATEST_VERSION || APP_VERSION).trim();
+  // Devices below APP_MIN_VERSION are told the update is mandatory (blocking).
+  // 1.8.0 is the first release with the in-app updater, so it is the floor.
+  const minVersion = String(process.env.APP_MIN_VERSION || '1.8.0').trim();
+  const notes = String(process.env.APP_UPDATE_NOTES || 'Adaptive layout for all phone and tablet sizes, hardened owner tokens, crash reporting, cloud restore, consolidated reports, sync retry and security fixes.').trim();
   const cacheKey = [latest, minVersion, notes, stat ? stat.mtimeMs + ':' + stat.size : 'missing', process.env.APP_APK_SHA256 || ''].join('|');
   if (appUpdateCache.meta && appUpdateCache.key === cacheKey) return appUpdateCache.meta;
   let sha256 = String(process.env.APP_APK_SHA256 || '').trim().toLowerCase();
@@ -298,6 +477,13 @@ function versionRes(req, res) {
   const meta = appUpdateMeta();
   const base = publicBaseUrl(req);
   const apkUrl = meta.apkReady ? (base ? base + '/api/app/download' : '/api/app/download') : '';
+  // Per-device rollout flags: the app sends its installed version as ?v= or
+  // in the x-app-version header so every device class is told exactly what to do.
+  let installed = '';
+  try { installed = String(new url.URL(req.url, 'http://localhost').searchParams.get('v') || '').trim(); } catch (e) { /* ignore */ }
+  if (!installed && req && req.headers) installed = String(req.headers['x-app-version'] || '').trim();
+  const updateAvailable = !!(installed && meta.latest && compareVersions(installed, meta.latest) < 0);
+  const updateRequired = !!(installed && meta.minVersion && compareVersions(installed, meta.minVersion) < 0);
   json(res, 200, {
     ok: true,
     latest: meta.latest,
@@ -308,6 +494,8 @@ function versionRes(req, res) {
     sha256: meta.sha256,
     size: meta.size,
     publishedAt: meta.publishedAt,
+    updateAvailable,
+    updateRequired,
     serverTime: Date.now(),
   });
 }
@@ -338,26 +526,67 @@ function categoriesRes(res) {
   json(res, 200, { categories, total: categories.length });
 }
 
+async function authLoginResponse(res, user, deviceId, extra) {
+  const tokens = await issueTokenPair(user, deviceId);
+  const role = String(user.role || '').toLowerCase();
+  const out = Object.assign({
+    ok: true,
+    token: tokens.token,
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    tokenType: 'Bearer',
+    expiresAt: tokens.expiresAt,
+    refreshExpiresAt: tokens.refreshExpiresAt,
+    user: {
+      username: user.username,
+      displayName: user.displayName || user.display_name || user.username,
+      role: user.role,
+      shopCode: user.shopCode || user.shop_code || '',
+      permissions: user.permissions || {},
+    },
+  }, extra || {});
+  // Backwards-compatible alias for older clients / curl scripts.
+  if (['system', 'admin', 'owner'].includes(role)) out.systemToken = tokens.token;
+  return json(res, 200, out);
+}
+function credentialMatchesRow(row, username, password, suppliedHash) {
+  const stored = String((row && row.password_hash) || '').trim().toLowerCase();
+  if (!stored) return false;
+  const supplied = String(suppliedHash || '').trim().toLowerCase();
+  if (supplied && supplied === stored) return true;
+  if (!password) return false;
+  if (sha256UserHash(username, password).toLowerCase() === stored) return true;
+  if (fnvHash(username + '|' + password + '|CrownAndGroveUser').toLowerCase() === stored) return true;
+  return false;
+}
 async function loginRes(req, res) {
   const data = await parseJson(req);
-  const username = (data.username || '').toLowerCase();
-  const password = data.password || '';
+  const username = String(data.username || '').trim().toLowerCase();
+  const password = String(data.password || '');
+  const suppliedHash = String(data.passwordHash || '').trim().toLowerCase();
+  const deviceId = String(req.headers['x-device-id'] || data.deviceId || '').trim();
 
   // System account (matches the app-side system credential hash)
-  if (username === 'system' && fnvHash(username + '|' + password + '|CrownAndGroveSystem') === fnvHash('system|crown-grove-system|CrownAndGroveSystem')) {
-    return json(res, 200, { ok: true, systemToken: issueSystemToken(), user: { username: 'system', role: 'system' } });
+  const systemHash = fnvHash('system|crown-grove-system|CrownAndGroveSystem');
+  const systemSha = nodeCrypto.createHash('sha256').update('system|crown-grove-system|CrownAndGroveSystem').digest('hex');
+  if (username === 'system' && (
+    fnvHash(username + '|' + password + '|CrownAndGroveSystem') === systemHash ||
+    suppliedHash === systemHash || suppliedHash === systemSha)) {
+    return authLoginResponse(res, { username: 'system', displayName: 'System', role: 'system', permissions: {} }, deviceId);
   }
 
-  // Mode A: verify against pos_profiles
+  // Mode A: verify against pos_profiles (password hash must match).
   if (isModeA()) {
     try {
-      const r = await dbQuery('SELECT id, username, display_name, role, active, permissions FROM pos_profiles WHERE username = $1', [username]);
+      const r = await dbQuery('SELECT id, username, display_name, role, active, permissions, shop_code, password_hash FROM pos_profiles WHERE LOWER(username) = $1 ORDER BY active DESC, synced_at DESC NULLS LAST LIMIT 1', [username]);
       const row = r.rows[0];
-      // Password hash is verified app-side; server accepts a matching known user.
-      if (row && row.active !== false) {
-        const out = { ok: true, token: 'crown-' + Buffer.from(username).toString('base64').replace(/=/g, ''), user: { username: row.username, role: row.role, permissions: row.permissions || {} } };
-        if (row.role === 'admin') out.systemToken = issueSystemToken();
-        return json(res, 200, out);
+      if (row && row.active !== false && credentialMatchesRow(row, username, password, suppliedHash)) {
+        let perms = row.permissions;
+        if (typeof perms === 'string') { try { perms = JSON.parse(perms || '{}'); } catch (e) { perms = {}; } }
+        return authLoginResponse(res, {
+          username: row.username, displayName: row.display_name || row.username, role: row.role,
+          permissions: perms || {}, shopCode: row.shop_code || '',
+        }, deviceId);
       }
       return json(res, 401, { error: 'Invalid username or password' });
     } catch (e) {
@@ -367,12 +596,66 @@ async function loginRes(req, res) {
 
   // Mode B
   const user = users.get(username) || null;
-  if (user && user.passwordHash === fnvHash(username + '|' + password + '|CrownAndGroveUser')) {
-    const out = { ok: true, token: 'crown-' + Buffer.from(username).toString('base64').replace(/=/g, ''), user: { username: user.username, role: user.role, permissions: user.permissions } };
-    if (user.role === 'admin') out.systemToken = issueSystemToken();
-    return json(res, 200, out);
+  if (user && user.active !== false && (
+    user.passwordHash === fnvHash(username + '|' + password + '|CrownAndGroveUser') ||
+    (suppliedHash && user.passwordHash && user.passwordHash.toLowerCase() === suppliedHash))) {
+    return authLoginResponse(res, user, deviceId);
   }
   json(res, 401, { error: 'Invalid username or password' });
+}
+
+async function authRefreshRes(req, res) {
+  const data = await parseJson(req);
+  const token = data.refreshToken || data.token || bearerToken(req);
+  const payload = await resolveAuthToken(token);
+  if (!payload || payload.kind !== 'refresh') {
+    return json(res, 401, { error: 'Invalid or expired refresh token.', code: 'REFRESH_INVALID' });
+  }
+  const headerDevice = String(req.headers['x-device-id'] || data.deviceId || '').trim();
+  if (payload.deviceId && headerDevice !== payload.deviceId) {
+    return json(res, 401, { error: 'Refresh token is bound to a different device.', code: 'DEVICE_MISMATCH' });
+  }
+  if (isModeA()) {
+    try {
+      const r = await dbQuery('SELECT active FROM pos_profiles WHERE LOWER(username) = $1 ORDER BY active DESC LIMIT 1', [payload.sub]);
+      if (payload.role !== 'system' && r.rows[0] && r.rows[0].active === false) {
+        return json(res, 403, { error: 'Account is suspended.', code: 'ACCOUNT_SUSPENDED' });
+      }
+    } catch (e) { /* non-fatal */ }
+  } else if (payload.role !== 'system') {
+    const u = users.get(payload.sub);
+    if (u && u.active === false) return json(res, 403, { error: 'Account is suspended.', code: 'ACCOUNT_SUSPENDED' });
+  }
+  await revokeTokenPayload(payload);
+  const tokens = await issueTokenPair({ username: payload.sub, role: payload.role }, headerDevice || payload.deviceId || '');
+  const out = {
+    ok: true, token: tokens.token, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken,
+    tokenType: 'Bearer', expiresAt: tokens.expiresAt, refreshExpiresAt: tokens.refreshExpiresAt,
+    user: { username: payload.sub, role: payload.role },
+  };
+  if (['system', 'admin', 'owner'].includes(payload.role)) out.systemToken = tokens.token;
+  return json(res, 200, out);
+}
+async function authRevokeRes(req, res) {
+  const data = await parseJson(req);
+  const candidates = [];
+  if (data.refreshToken) candidates.push(data.refreshToken);
+  if (data.token) candidates.push(data.token);
+  const headerToken = bearerToken(req);
+  if (headerToken) candidates.push(headerToken);
+  let revoked = 0;
+  for (const candidate of candidates) {
+    const payload = verifySignedToken(candidate);
+    if (payload) { await revokeTokenPayload(payload); revoked++; }
+  }
+  return json(res, 200, { ok: true, revoked });
+}
+async function authSessionRes(req, res) {
+  const payload = await resolveAuthToken(bearerToken(req));
+  if (!payload || payload.kind === 'refresh') return json(res, 401, { ok: false, error: 'Not signed in.' });
+  const headerDevice = String(req.headers['x-device-id'] || '').trim();
+  if (payload.deviceId && headerDevice !== payload.deviceId) return json(res, 401, { ok: false, error: 'Token is bound to a different device.' });
+  return json(res, 200, { ok: true, user: { username: payload.sub, role: payload.role }, deviceId: payload.deviceId || '', expiresAt: payload.exp });
 }
 
 // ---- Device ID ↔ Shop Code binding ----
@@ -625,7 +908,7 @@ async function installationPost(req, res) {
          data.trialStart || now, data.trialEnd || (now + 30 * 86400000),
          data.activatedUntil || 0, data.mode || 'trial', data.status || '30-day trial active',
          data.daysRemaining != null ? data.daysRemaining : 30, data.hoursRemaining != null ? data.hoursRemaining : 720,
-         now, effectiveShop, data.appVersion || '1.8.0', String(data.accountRole||'').trim().toLowerCase() || null,
+         now, effectiveShop, data.appVersion || APP_VERSION, String(data.accountRole||'').trim().toLowerCase() || null,
          trackedUsername]
       );
       if (effectiveShop && requestedUsername) await recordDeviceUser(deviceId, requestedUsername, effectiveShop);
@@ -852,7 +1135,7 @@ async function syncDownloadRes(res, deviceId, shopCode) {
 }
 
 // Sync pull — all shop data for restore/merge (app joins by shop code)
-async function syncPullRes(res, shopCode, deviceId) {
+async function syncPullRes(res, shopCode, deviceId, isRestore) {
   shopCode = normalizeShopBinding(shopCode);
   if (await enforceDeviceBinding(res, deviceId, shopCode)) return;
   if (!shopCode) return json(res, 400, { error: 'shopCode required' });
@@ -865,15 +1148,20 @@ async function syncPullRes(res, shopCode, deviceId) {
       const creditPayments = await dbQuery('SELECT id, sale_id, receipt_no, customer_name, customer_phone, amount, date, recorded_by, shop_code, shop_name FROM pos_credit_payments WHERE shop_code = $1 ORDER BY date DESC LIMIT 5000', [shopCode]);
       const profiles = await dbQuery('SELECT id, username, display_name, role, active, permissions, phone, email, provider, shop_code, shop_name, password_hash, device_id FROM pos_profiles WHERE shop_code = $1', [shopCode]);
       const found = !!(shop.rows[0] || products.rows.length || sales.rows.length || expenses.rows.length || creditPayments.rows.length || profiles.rows.length);
+      if (isRestore) {
+        await recordServerAudit('system', 'Device restored from cloud', deviceId + ' • ' + shopCode + ' • ' + sales.rows.length + ' sales, ' + products.rows.length + ' products', shopCode);
+      }
       return json(res, 200, {
-        ok: true, found, mode: 'A', shop: shop.rows[0] ? mapShopRow(shop.rows[0]) : { shopCode },
+        ok: true, found, mode: 'A', restored: isRestore === true, restoredAt: new Date().toISOString(),
+        shop: shop.rows[0] ? mapShopRow(shop.rows[0]) : { shopCode },
         products: products.rows, sales: sales.rows, expenses: expenses.rows,
         creditPayments: creditPayments.rows, profiles: profiles.rows,
+        counts: { sales: sales.rows.length, products: products.rows.length, expenses: expenses.rows.length, creditPayments: creditPayments.rows.length, profiles: profiles.rows.length },
         serverStateEpoch: Date.now(),
       });
     } catch (e) { console.error('syncPull Mode A error:', e.message); }
   }
-  return json(res, 200, { ok: true, found: false, mode: 'B', shop: null, products: [], sales: [], expenses: [], creditPayments: [], profiles: [], serverStateEpoch: Date.now() });
+  return json(res, 200, { ok: true, found: false, restored: isRestore === true, restoredAt: new Date().toISOString(), mode: 'B', shop: null, products: [], sales: [], expenses: [], creditPayments: [], profiles: [], counts: { sales: 0, products: 0, expenses: 0, creditPayments: 0, profiles: 0 }, serverStateEpoch: Date.now() });
 }
 
 // ---------------- Branches (shops) ----------------
@@ -1702,6 +1990,220 @@ async function ownerDeviceUsageRes(req, res) {
   json(res, 200, { ok: true, devices: rows, total: rows.length, mode: 'B' });
 }
 
+// ---------------- Crash reporting (Phase 9) ----------------
+async function ensureCrashTableA() {
+  if (crashTableReady || !isModeA()) return;
+  try {
+    await dbQuery(`CREATE TABLE IF NOT EXISTS public.pos_crashes (
+      id TEXT PRIMARY KEY,
+      device_id TEXT,
+      shop_code TEXT,
+      username TEXT,
+      app_version TEXT,
+      platform TEXT,
+      message TEXT,
+      stack TEXT,
+      context TEXT,
+      occurred_at TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await dbQuery('CREATE INDEX IF NOT EXISTS pos_crashes_created_idx ON public.pos_crashes(created_at DESC)');
+    await dbQuery('ALTER TABLE public.pos_crashes ENABLE ROW LEVEL SECURITY');
+    crashTableReady = true;
+  } catch (e) { console.error('ensureCrashTableA:', e.message); }
+}
+async function crashSubmitRes(req, res) {
+  const data = await parseJson(req);
+  const deviceId = String(data.deviceId || req.headers['x-device-id'] || '').trim().slice(0, 120);
+  const raw = Array.isArray(data.crashes) ? data.crashes : [data];
+  const entries = [];
+  for (const c of raw.slice(0, 20)) {
+    if (!c || typeof c !== 'object') continue;
+    const message = String(c.message || data.message || '').trim();
+    if (!message) continue;
+    let context = '';
+    if (c.context != null) {
+      try { context = typeof c.context === 'string' ? c.context : JSON.stringify(c.context); } catch (e) { context = ''; }
+    }
+    entries.push({
+      id: nextId('cr'),
+      deviceId,
+      shopCode: normalizeShopBinding(c.shopCode || data.shopCode),
+      username: String(c.username || data.username || '').trim().slice(0, 80),
+      appVersion: String(c.appVersion || data.appVersion || '').trim().slice(0, 40),
+      platform: String(c.platform || data.platform || 'webview').trim().slice(0, 40),
+      message: message.slice(0, 1000),
+      stack: String(c.stack || data.stack || '').slice(0, 8000),
+      context: String(context || '').slice(0, 2000),
+      occurredAt: String(c.occurredAt || c.timestamp || new Date().toISOString()).slice(0, 40),
+    });
+  }
+  if (!entries.length) return json(res, 400, { error: 'A crash message is required' });
+  if (isModeA()) {
+    try {
+      await ensureCrashTableA();
+      for (const e of entries) {
+        await dbQuery(
+          `INSERT INTO public.pos_crashes (id, device_id, shop_code, username, app_version, platform, message, stack, context, occurred_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [e.id, e.deviceId, e.shopCode, e.username, e.appVersion, e.platform, e.message, e.stack, e.context, e.occurredAt]);
+      }
+      return json(res, 200, { ok: true, recorded: entries.length, mode: 'A' });
+    } catch (e) { console.error('crashSubmit Mode A error:', e.message); }
+  }
+  for (const e of entries) crashStore.unshift(Object.assign({ createdAt: new Date().toISOString() }, e));
+  if (crashStore.length > 1000) crashStore.length = 1000;
+  return json(res, 200, { ok: true, recorded: entries.length, mode: 'B' });
+}
+async function ownerCrashesRes(req, res, shopCode) {
+  shopCode = normalizeShopBinding(shopCode);
+  if (isModeA()) {
+    try {
+      await ensureCrashTableA();
+      const r = shopCode
+        ? await dbQuery('SELECT * FROM public.pos_crashes WHERE shop_code = $1 ORDER BY created_at DESC LIMIT 300', [shopCode])
+        : await dbQuery('SELECT * FROM public.pos_crashes ORDER BY created_at DESC LIMIT 300');
+      const crashes = r.rows.map(x => ({
+        id: x.id, deviceId: x.device_id || '', shopCode: x.shop_code || '', username: x.username || '',
+        appVersion: x.app_version || '', platform: x.platform || '', message: x.message || '', stack: x.stack || '',
+        context: x.context || '', occurredAt: x.occurred_at || null, createdAt: x.created_at || null,
+      }));
+      return json(res, 200, { ok: true, crashes, total: crashes.length, mode: 'A' });
+    } catch (e) { console.error('ownerCrashes Mode A error:', e.message); }
+  }
+  const crashes = crashStore.filter(c => !shopCode || c.shopCode === shopCode).slice(0, 300);
+  return json(res, 200, { ok: true, crashes, total: crashes.length, mode: 'B' });
+}
+async function ownerClearCrashesRes(req, res) {
+  const data = await parseJson(req);
+  const id = String(data.id || '').trim();
+  const all = data.all === true;
+  if (!all && !id) return json(res, 400, { error: 'id required (or all:true)' });
+  if (isModeA()) {
+    try {
+      await ensureCrashTableA();
+      const r = all
+        ? await dbQuery('DELETE FROM public.pos_crashes RETURNING id')
+        : await dbQuery('DELETE FROM public.pos_crashes WHERE id = $1 RETURNING id', [id]);
+      return json(res, 200, { ok: true, removed: r.rowCount || 0, mode: 'A' });
+    } catch (e) { console.error('ownerClearCrashes error:', e.message); return json(res, 500, { error: e.message }); }
+  }
+  let removed = 0;
+  if (all) { removed = crashStore.length; crashStore.length = 0; }
+  else { const i = crashStore.findIndex(c => c.id === id); if (i >= 0) { crashStore.splice(i, 1); removed = 1; } }
+  return json(res, 200, { ok: true, removed, mode: 'B' });
+}
+
+// ---------------- Consolidated multi-shop reporting (Phase 9) ----------------
+function csvEscape(value) {
+  return '"' + String(value == null ? '' : value).replace(/"/g, '""') + '"';
+}
+function sendCsv(res, filename, rows) {
+  const csv = '\uFEFF' + rows.map(row => row.map(csvEscape).join(',')).join('\r\n');
+  res.writeHead(200, {
+    'Content-Type': 'text/csv; charset=utf-8',
+    'Content-Disposition': 'attachment; filename="' + String(filename || 'export.csv').replace(/[^A-Za-z0-9._-]/g, '_') + '"',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(csv);
+}
+function normalizeDateBound(value, endOfDay) {
+  const s = String(value || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s + (endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z');
+  const t = new Date(s).getTime();
+  return Number.isFinite(t) ? new Date(t).toISOString() : '';
+}
+function reportRangeFromQuery(parsed) {
+  const now = Date.now();
+  let from = normalizeDateBound(parsed.searchParams.get('from'), false);
+  let to = normalizeDateBound(parsed.searchParams.get('to'), true);
+  if (!from) from = new Date(now - 30 * 86400000).toISOString();
+  if (!to) to = new Date(now).toISOString();
+  return { from, to };
+}
+async function ownerConsolidatedReportRes(req, res, parsed) {
+  const { from, to } = reportRangeFromQuery(parsed);
+  const wantsCsv = String(parsed.searchParams.get('format') || '').toLowerCase() === 'csv';
+  const emptyTotals = { shops: 0, devices: 0, salesCount: 0, revenue: 0, refundedCount: 0, refundedValue: 0, expenses: 0, net: 0 };
+  let shops = [];
+  let daily = [];
+  if (isModeA()) {
+    try {
+      const r = await dbQuery(
+        `SELECT s.shop_code, s.business_name, s.branch_name, s.owner_name, s.owner_phone,
+                (SELECT COUNT(*)::int FROM installations i WHERE i.shop_code = s.shop_code)::int AS devices,
+                COALESCE(sa.sales_count,0)::int AS sales_count,
+                COALESCE(sa.revenue,0)::float AS revenue,
+                COALESCE(sa.refunded_count,0)::int AS refunded_count,
+                COALESCE(sa.refunded_value,0)::float AS refunded_value,
+                COALESCE(ex.expenses,0)::float AS expenses
+         FROM pos_shops s
+         LEFT JOIN (
+           SELECT shop_code,
+                  COUNT(*) FILTER (WHERE status <> 'refunded')::int AS sales_count,
+                  COALESCE(SUM(total) FILTER (WHERE status <> 'refunded'),0)::float AS revenue,
+                  COUNT(*) FILTER (WHERE status = 'refunded')::int AS refunded_count,
+                  COALESCE(SUM(total) FILTER (WHERE status = 'refunded'),0)::float AS refunded_value
+           FROM pos_sales WHERE date >= $1 AND date <= $2 GROUP BY shop_code
+         ) sa ON sa.shop_code = s.shop_code
+         LEFT JOIN (
+           SELECT shop_code, COALESCE(SUM(amount),0)::float AS expenses
+           FROM pos_expenses WHERE date >= $1 AND date <= $2 GROUP BY shop_code
+         ) ex ON ex.shop_code = s.shop_code
+         ORDER BY s.business_name NULLS LAST, s.shop_code`, [from, to]);
+      shops = r.rows.map(x => ({
+        shopCode: x.shop_code || '', businessName: x.business_name || '', branchName: x.branch_name || '',
+        ownerName: x.owner_name || '', ownerPhone: x.owner_phone || '',
+        devices: Number(x.devices || 0), salesCount: Number(x.sales_count || 0), revenue: Number(x.revenue || 0),
+        refundedCount: Number(x.refunded_count || 0), refundedValue: Number(x.refunded_value || 0),
+        expenses: Number(x.expenses || 0), net: Number(x.revenue || 0) - Number(x.expenses || 0),
+      }));
+      const d = await dbQuery(
+        `SELECT LEFT(date,10) AS day, COUNT(*)::int AS sales_count, COALESCE(SUM(total),0)::float AS revenue
+         FROM pos_sales
+         WHERE status <> 'refunded' AND date >= $1 AND date <= $2
+         GROUP BY 1 ORDER BY 1`, [from, to]);
+      daily = d.rows.map(x => ({ day: x.day, salesCount: Number(x.sales_count || 0), revenue: Number(x.revenue || 0) }));
+    } catch (e) { console.error('ownerConsolidatedReport Mode A error:', e.message); }
+  }
+  const totals = shops.reduce((acc, s) => {
+    acc.shops += 1; acc.devices += s.devices; acc.salesCount += s.salesCount; acc.revenue += s.revenue;
+    acc.refundedCount += s.refundedCount; acc.refundedValue += s.refundedValue; acc.expenses += s.expenses;
+    acc.net += s.net;
+    return acc;
+  }, Object.assign({}, emptyTotals));
+  if (wantsCsv) {
+    const rows = [['Shop Code', 'Business', 'Branch', 'Owner', 'Devices', 'Completed Sales', 'Revenue', 'Refunded Count', 'Refunded Value', 'Expenses', 'Net (Revenue - Expenses)']];
+    shops.forEach(s => rows.push([s.shopCode, s.businessName, s.branchName, s.ownerName, s.devices, s.salesCount, s.revenue, s.refundedCount, s.refundedValue, s.expenses, s.net]));
+    rows.push(['TOTAL', '', '', '', totals.devices, totals.salesCount, totals.revenue, totals.refundedCount, totals.refundedValue, totals.expenses, totals.net]);
+    return sendCsv(res, 'CrownAndGrove-Consolidated-' + from.slice(0, 10) + '_' + to.slice(0, 10) + '.csv', rows);
+  }
+  return json(res, 200, {
+    ok: true, mode: isModeA() ? 'A' : 'B', generatedAt: new Date().toISOString(),
+    from, to, totals, shops, daily, count: shops.length,
+  });
+}
+async function ownerAuditExportRes(req, res, parsed, shopCode) {
+  const { from, to } = reportRangeFromQuery(parsed);
+  shopCode = normalizeShopBinding(shopCode || parsed.searchParams.get('shopCode') || '');
+  let logs = [];
+  if (isModeA()) {
+    try {
+      const params = [];
+      let where = [];
+      if (shopCode) { params.push(shopCode); where.push('shop_code = $' + params.length); }
+      params.push(from); where.push('created_at >= $' + params.length + '::timestamptz');
+      params.push(to); where.push('created_at <= $' + params.length + '::timestamptz');
+      const r = await dbQuery('SELECT username, action, details, shop_code, created_at FROM audit_log WHERE ' + where.join(' AND ') + ' ORDER BY created_at DESC LIMIT 5000', params);
+      logs = r.rows.map(a => [a.created_at ? new Date(a.created_at).toISOString() : '', a.username || '', a.action || '', a.details || '', a.shop_code || '']);
+    } catch (e) { console.error('ownerAuditExport error:', e.message); }
+  }
+  const rows = [['Timestamp', 'User', 'Action', 'Details', 'Shop Code']].concat(logs);
+  return sendCsv(res, 'CrownAndGrove-AuditLog-' + from.slice(0, 10) + '_' + to.slice(0, 10) + '.csv', rows);
+}
+
 // ---------------- Phase 5: M-Pesa / WhatsApp / eTIMS ----------------
 async function stkPushRes(req, res) {
   const data = await parseJson(req);
@@ -1723,12 +2225,180 @@ async function whatsappMessageRes(req, res) {
   if (!data.phoneNumber || !data.message) return json(res, 400, { error: 'phoneNumber and message required' });
   json(res, 200, { ok: true, messageId: 'wh-' + nextId('m'), status: 'sent', message: 'WhatsApp message queued' + (isModeA() ? '' : ' (Mode B stub)'), sentAt: new Date().toISOString() });
 }
-function etimsStatusRes(res) {
-  json(res, 200, { ok: true, etimsConnected: false, message: 'eTIMS gateway not configured', timestamp: new Date().toISOString() });
+async function ensureEtimsTableA() {
+  if (etimsTableReady || !isModeA()) return;
+  try {
+    await dbQuery(`CREATE TABLE IF NOT EXISTS public.pos_etims_exports (
+      id TEXT PRIMARY KEY,
+      shop_code TEXT,
+      sale_id TEXT,
+      receipt_no TEXT,
+      payload JSONB NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending_submission',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`);
+    await dbQuery('CREATE INDEX IF NOT EXISTS pos_etims_exports_shop_idx ON public.pos_etims_exports(shop_code)');
+    await dbQuery('ALTER TABLE public.pos_etims_exports ENABLE ROW LEVEL SECURITY');
+    etimsTableReady = true;
+  } catch (e) { console.error('ensureEtimsTableA:', e.message); }
+}
+function etimsGatewayConfigured() {
+  return !!(String(process.env.ETIMS_BASE_URL || '').trim() && String(process.env.ETIMS_API_KEY || '').trim());
+}
+async function etimsStatusRes(res) {
+  let pendingExports = etimsExports.length;
+  if (isModeA()) {
+    try {
+      await ensureEtimsTableA();
+      const r = await dbQuery("SELECT COUNT(*)::int AS n FROM public.pos_etims_exports WHERE status = 'pending_submission'");
+      pendingExports = Number((r.rows[0] || {}).n || 0);
+    } catch (e) { /* table unavailable */ }
+  }
+  const configured = etimsGatewayConfigured();
+  json(res, 200, {
+    ok: true,
+    etimsConnected: configured,
+    gatewayConfigured: configured,
+    mode: configured ? 'gateway' : 'offline-export',
+    pendingExports,
+    message: configured
+      ? 'eTIMS gateway configured — exports are queued for submission'
+      : 'eTIMS gateway not configured — offline eTIMS JSON export and queue are available',
+    timestamp: new Date().toISOString(),
+  });
+}
+function buildEtimsPayload(rawSale, opts) {
+  const s = rawSale || {};
+  const cfg = opts || {};
+  const items = Array.isArray(s.items) ? s.items : [];
+  const saleId = String(s.id || cfg.saleId || '').trim();
+  const receiptNo = String(s.receipt_no || s.receiptNo || saleId || '').trim();
+  const total = Number(s.total || 0);
+  const vat = Number(s.vat || 0);
+  const subtotal = Number(s.subtotal != null ? s.subtotal : Math.max(0, total - vat));
+  const discount = Number(s.discount || 0);
+  const issuedAt = s.date || s.dateLabel || new Date().toISOString();
+  const refunded = String(s.status || '').toLowerCase() === 'refunded';
+  const shopCode = normalizeShopBinding(s.shop_code || s.shopCode || cfg.shopCode);
+  const businessName = String(cfg.businessName || s.business_name || s.businessName || '').trim();
+  const payload = {
+    schema: 'crown-grove-etims-v1',
+    invoiceNumber: receiptNo || ('INV-' + saleId),
+    invoiceType: refunded ? 'credit_note' : 'invoice',
+    issuedAt: issuedAt,
+    currency: cfg.currency || s.currency || 'KES',
+    seller: {
+      shopCode,
+      businessName,
+      branchName: String(cfg.branchName || s.shop_name || s.shopName || '').trim(),
+      kraPin: String(cfg.kraPin || '').trim(),
+    },
+    buyer: {
+      name: String(s.customer_name || s.customerName || 'Cash customer').trim() || 'Cash customer',
+      phone: String(s.customer_phone || s.customerPhone || '').trim(),
+      pin: String(s.customer_pin || '').trim(),
+    },
+    lineItems: items.map((it, index) => {
+      const qty = Number(it.qty || 0);
+      const price = Number(it.price || 0);
+      return {
+        lineNumber: index + 1,
+        description: String(it.name || it.description || 'Item'),
+        quantity: qty,
+        unitPrice: price,
+        lineTotal: Math.round(qty * price * 100) / 100,
+        taxType: 'VAT',
+        taxRate: 16,
+      };
+    }),
+    totals: {
+      subtotal: Math.round(subtotal * 100) / 100,
+      vat: Math.round(vat * 100) / 100,
+      discount: Math.round(discount * 100) / 100,
+      total: Math.round(total * 100) / 100,
+    },
+    payment: {
+      method: String(s.payment || 'Cash'),
+      status: String(s.payment_status || s.paymentStatus || 'paid'),
+      cashier: String(s.cashier || ''),
+    },
+    originalInvoiceNumber: refunded ? String(s.original_receipt || receiptNo) : undefined,
+    status: 'pending_submission',
+    submittedAt: null,
+    gatewayResponse: null,
+    verification: {
+      localControlCode: 'CG-' + nodeCrypto.createHash('sha256').update(shopCode + '|' + receiptNo + '|' + total).digest('hex').slice(0, 12).toUpperCase(),
+      qrPayload: JSON.stringify({ invoice: receiptNo, shop: shopCode, total, currency: cfg.currency || s.currency || 'KES', vat }),
+    },
+  };
+  return payload;
 }
 async function etimsExportRes(req, res) {
   const data = await parseJson(req);
-  json(res, 200, { ok: true, message: 'eTIMS export not implemented yet', saleId: data.saleId || '' });
+  const requestedSales = [];
+  if (data.sale && typeof data.sale === 'object') requestedSales.push(data.sale);
+  if (Array.isArray(data.sales)) data.sales.forEach(s => { if (s && typeof s === 'object') requestedSales.push(s); });
+  const saleId = String(data.saleId || '').trim();
+  const shopCode = normalizeShopBinding(data.shopCode || req.headers['x-shop-code'] || '');
+  if (!requestedSales.length && saleId && isModeA()) {
+    try {
+      const r = await dbQuery(
+        `SELECT id, receipt_no, shop_code, shop_name, date, status, cashier, customer_name, customer_phone, payment, subtotal, vat, discount, total, items
+         FROM pos_sales WHERE id = $1 AND ($2 = '' OR shop_code = $2) LIMIT 1`, [saleId, shopCode]);
+      if (r.rows[0]) requestedSales.push(r.rows[0]);
+    } catch (e) { console.error('etimsExport lookup error:', e.message); }
+  }
+  if (!requestedSales.length) {
+    if (saleId) requestedSales.push({ id: saleId, receipt_no: data.receiptNo || saleId, total: data.total || 0, vat: data.vat || 0, subtotal: data.subtotal || 0, items: data.items || [], shop_code: shopCode });
+    else return json(res, 400, { error: 'saleId, sale, or sales[] required' });
+  }
+  const exportsOut = [];
+  for (const sale of requestedSales.slice(0, 200)) {
+    const payload = buildEtimsPayload(sale, {
+      saleId,
+      shopCode: shopCode || sale.shop_code || sale.shopCode,
+      businessName: data.businessName,
+      branchName: data.branchName,
+      kraPin: data.kraPin,
+      currency: data.currency,
+    });
+    const exportId = nextId('etims');
+    const record = {
+      id: exportId,
+      shopCode: payload.seller.shopCode,
+      saleId: String(sale.id || saleId || ''),
+      receiptNo: payload.invoiceNumber,
+      payload,
+      status: 'pending_submission',
+      createdAt: new Date().toISOString(),
+    };
+    if (isModeA()) {
+      try {
+        await ensureEtimsTableA();
+        await dbQuery(
+          `INSERT INTO public.pos_etims_exports (id, shop_code, sale_id, receipt_no, payload, status)
+           VALUES ($1,$2,$3,$4,$5::jsonb,'pending_submission')`,
+          [record.id, record.shopCode, record.saleId, record.receiptNo, JSON.stringify(payload)]);
+      } catch (e) { console.error('etimsExport store error:', e.message); }
+    } else {
+      etimsExports.unshift(record);
+      if (etimsExports.length > 500) etimsExports.length = 500;
+    }
+    exportsOut.push({
+      id: record.id, saleId: record.saleId, receiptNo: record.receiptNo, status: record.status,
+      filename: 'CrownAndGrove-eTIMS-' + String(record.receiptNo || record.saleId || exportId).replace(/[^A-Za-z0-9._-]/g, '_') + '.json',
+      payload,
+    });
+  }
+  const first = exportsOut[0];
+  return json(res, 200, {
+    ok: true,
+    saleId: first.saleId,
+    message: exportsOut.length + ' eTIMS export(s) prepared for offline queue',
+    etimsConnected: etimsGatewayConfigured(),
+    export: first,
+    exports: exportsOut,
+  });
 }
 
 // ---------------- Phase 6: Account recovery ----------------
@@ -1792,15 +2462,15 @@ async function ensureCloudSyncGrants(){
     )`);
     await dbQuery('ALTER TABLE public.pos_shop_config ENABLE ROW LEVEL SECURITY');
     await dbQuery('GRANT SELECT, INSERT, UPDATE, DELETE ON public.pos_shop_config TO anon, authenticated');
-    await dbQuery('DROP POLICY IF EXISTS "pos shop config all" ON public.pos_shop_config');
-    await dbQuery('CREATE POLICY "pos shop config all" ON public.pos_shop_config FOR ALL TO anon, authenticated USING (true) WITH CHECK (true)');
+    if (!HARDENED_RLS) {
+      await dbQuery('DROP POLICY IF EXISTS "pos shop config all" ON public.pos_shop_config');
+      await dbQuery('CREATE POLICY "pos shop config all" ON public.pos_shop_config FOR ALL TO anon, authenticated USING (true) WITH CHECK (true)');
+    }
     await dbQuery('ALTER TABLE public.audit_log ADD COLUMN IF NOT EXISTS shop_code TEXT');
     await dbQuery('GRANT SELECT, INSERT ON public.audit_log TO anon, authenticated');
-    await dbQuery(`DO $$
-      DECLARE t TEXT;
-      BEGIN
-        FOREACH t IN ARRAY ARRAY['pos_profiles','pos_products','pos_sales','pos_expenses','pos_credit_payments'] LOOP
-          EXECUTE format('ALTER TABLE public.%I ADD COLUMN IF NOT EXISTS shop_name TEXT', t);
+    // When HARDENED_RLS=1 the boot bootstrap must not recreate permissive
+    // policies; apply supabase/20261225_15_security_hardening.sql instead.
+    const legacyPolicies = HARDENED_RLS ? '' : `
           EXECUTE format('DROP POLICY IF EXISTS "pos read all" ON %I', t);
           EXECUTE format('CREATE POLICY "pos read all" ON %I FOR SELECT TO anon, authenticated USING (true)', t);
           EXECUTE format('DROP POLICY IF EXISTS "pos insert" ON %I', t);
@@ -1808,14 +2478,21 @@ async function ensureCloudSyncGrants(){
           EXECUTE format('DROP POLICY IF EXISTS "pos update all" ON %I', t);
           EXECUTE format('CREATE POLICY "pos update all" ON %I FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true)', t);
           EXECUTE format('DROP POLICY IF EXISTS "pos delete all" ON %I', t);
-          EXECUTE format('CREATE POLICY "pos delete all" ON %I FOR DELETE TO anon, authenticated USING (true)', t);
+          EXECUTE format('CREATE POLICY "pos delete all" ON %I FOR DELETE TO anon, authenticated USING (true)', t);`;
+    await dbQuery(`DO $$
+      DECLARE t TEXT;
+      BEGIN
+        FOREACH t IN ARRAY ARRAY['pos_profiles','pos_products','pos_sales','pos_expenses','pos_credit_payments'] LOOP
+          EXECUTE format('ALTER TABLE public.%I ADD COLUMN IF NOT EXISTS shop_name TEXT', t);${legacyPolicies}
         END LOOP;
         ALTER TABLE public.pos_sales ADD COLUMN IF NOT EXISTS category_id INTEGER;
       END $$`);
-    await dbQuery('DROP POLICY IF EXISTS "pos update profiles" ON pos_profiles');
-    await dbQuery('CREATE POLICY "pos update profiles" ON pos_profiles FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true)');
-    await dbQuery('DROP POLICY IF EXISTS "pos delete profiles" ON pos_profiles');
-    await dbQuery('CREATE POLICY "pos delete profiles" ON pos_profiles FOR DELETE TO anon, authenticated USING (true)');
+    if (!HARDENED_RLS) {
+      await dbQuery('DROP POLICY IF EXISTS "pos update profiles" ON pos_profiles');
+      await dbQuery('CREATE POLICY "pos update profiles" ON pos_profiles FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true)');
+      await dbQuery('DROP POLICY IF EXISTS "pos delete profiles" ON pos_profiles');
+      await dbQuery('CREATE POLICY "pos delete profiles" ON pos_profiles FOR DELETE TO anon, authenticated USING (true)');
+    }
     // Make PostgREST pick up pos_shop_config and the new columns immediately.
     await dbQuery("NOTIFY pgrst, 'reload schema'");
     cloudSyncGrantsReady = true;
@@ -1836,20 +2513,33 @@ async function routeAsync(req, res) {
 
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-device-id, x-system-token, x-system-hash');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-device-id, x-system-token, x-shop-code');
   if (method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+
+  // Rate limiting: auth endpoints and owner APIs are protected per client IP.
+  if ((path === '/api/login' || path === '/api/auth/login' || path === '/api/auth/refresh') && !rateLimit(req, res, 'auth')) return;
+  if (path.startsWith('/api/owner/') && !rateLimit(req, res, 'owner')) return;
+  if (path === '/api/crash' && !rateLimit(req, res, 'crash')) return;
 
   // Phase 3
   if (path === '/api/health') return healthRes(res);
   if (path === '/api/version') return versionRes(req, res);
   if ((path === '/api/app/download' || path === '/downloads/crownandgrovepos.apk') && (method === 'GET' || method === 'HEAD')) return appDownloadRes(req, res);
   if (path === '/api/categories') return categoriesRes(res);
-  if (path === '/api/login' && method === 'POST') return loginRes(req, res);
+  if ((path === '/api/login' || path === '/api/auth/login') && method === 'POST') return loginRes(req, res);
+  if (path === '/api/auth/refresh' && method === 'POST') return authRefreshRes(req, res);
+  if (path === '/api/auth/revoke' && method === 'POST') return authRevokeRes(req, res);
+  if (path === '/api/auth/session' && method === 'GET') return authSessionRes(req, res);
   if (path === '/api/installation' && method === 'POST') return installationPost(req, res);
   if (path === '/api/installation' && method === 'GET') return installationGet(res, deviceId);
   if (path === '/api/sync/upload' && method === 'POST') return syncUploadRes(req, res, deviceId);
   if (path === '/api/sync/download' && method === 'GET') return syncDownloadRes(res, deviceId, parsed.searchParams.get('shopCode') || '');
-  if (path === '/api/sync/pull' && method === 'GET') return syncPullRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase(), deviceId);
+  if (path === '/api/sync/pull' && method === 'GET') return syncPullRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase(), deviceId, false);
+  if ((path === '/api/sync/restore' || path === '/api/restore') && (method === 'GET' || method === 'POST')) {
+    let restoreShop = (parsed.searchParams.get('shopCode') || '').trim().toUpperCase();
+    if (method === 'POST') { const body = await parseJson(req); restoreShop = String(body.shopCode || restoreShop || '').trim().toUpperCase(); }
+    return syncPullRes(res, restoreShop, deviceId, true);
+  }
   if (path === '/api/sync/delete' && method === 'POST') return syncDeleteRes(req, res, deviceId);
   if (path === '/api/branches/lookup' && method === 'GET') return branchLookupRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase());
   if (path === '/api/branches/first' && method === 'POST') return branchFirstRes(req, res);
@@ -1858,16 +2548,35 @@ async function routeAsync(req, res) {
   if (path === '/api/users' && method === 'GET') return usersListRes(res);
   if (path === '/api/users' && method === 'POST') return usersCreateRes(req, res);
 
+  // Crash reports (any app device can submit; owner can list/clear)
+  if (path === '/api/crash' && method === 'POST') return crashSubmitRes(req, res);
+
   // Feedback (any authenticated app user can submit; owner can list)
   if (path === '/api/feedback' && method === 'POST') return feedbackSubmitRes(req, res);
   if (path === '/api/audit' && method === 'POST') return auditSubmitRes(req, res);
   if (path === '/api/audit' && method === 'GET') return auditLogByShop(res, parsed.searchParams.get('shopCode') || '');
 
-  // Phase 4 — owner (system-token protected)
+  // Phase 4 — owner (expiring admin/owner token protected)
   if (path.startsWith('/api/owner/')) {
-    if (!requireSystem(req, res)) return;
+    if (!(await requireSystem(req, res))) return;
     if (path === '/api/owner/devices') return ownerDevicesRes(req, res);
     if (path === '/api/owner/analytics') return ownerAnalyticsRes(res);
+    if (path === '/api/owner/consolidated-report') return ownerConsolidatedReportRes(req, res, parsed);
+    if (path === '/api/owner/reports/consolidated') return ownerConsolidatedReportRes(req, res, parsed);
+    if (path === '/api/owner/audit-export.csv' || path === '/api/owner/audit-export') return ownerAuditExportRes(req, res, parsed, parsed.searchParams.get('shopCode') || '');
+    if (path === '/api/owner/crashes' && method === 'GET') return ownerCrashesRes(req, res, parsed.searchParams.get('shopCode') || '');
+    if (path === '/api/owner/crashes' && method === 'DELETE') return ownerClearCrashesRes(req, res);
+    if (path === '/api/owner/etims/exports' && method === 'GET') {
+      let exportsList = etimsExports;
+      if (isModeA()) {
+        try {
+          await ensureEtimsTableA();
+          const r = await dbQuery('SELECT id, shop_code, sale_id, receipt_no, status, created_at FROM public.pos_etims_exports ORDER BY created_at DESC LIMIT 200');
+          exportsList = r.rows.map(x => ({ id: x.id, shopCode: x.shop_code || '', saleId: x.sale_id || '', receiptNo: x.receipt_no || '', status: x.status || '', createdAt: x.created_at || null }));
+        } catch (e) { exportsList = []; }
+      }
+      return json(res, 200, { ok: true, exports: exportsList, total: exportsList.length, mode: isModeA() ? 'A' : 'B' });
+    }
     if (path === '/api/owner/audit-log') return ownerAuditLogRes(res, (parsed.searchParams.get('shopCode') || '').trim().toUpperCase());
     if (path === '/api/owner/toggle-flag' && method === 'POST') return ownerToggleFlagRes(req, res);
     if (path === '/api/owner/send-activation' && method === 'POST') return ownerSendActivationRes(req, res);
@@ -1913,6 +2622,6 @@ async function routeAsync(req, res) {
 const server = http.createServer(route);
 server.listen(PORT, () => {
   console.log('Crown & Grove POS Backend running at http://localhost:' + PORT);
-  console.log('Phase 7 — API contract v1.6.1 — Mode ' + (DATABASE_URL && pg ? 'A pending probe' : 'B (demo/in-memory)'));
+  console.log('Phase 9 — API contract v' + APP_VERSION + ' — Mode ' + (DATABASE_URL && pg ? 'A pending probe' : 'B (demo/in-memory)'));
 });
 console.log('Backend initialising...');

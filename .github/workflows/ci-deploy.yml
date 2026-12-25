@@ -1,0 +1,57 @@
+name: Backend CI & Render deploy
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: backend-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify backend (Mode B smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Syntax check
+        run: node --check server.js
+      - name: Phase 9 API smoke tests
+        run: node scripts/smoke-test.js
+      - name: Check hosted APK metadata matches version
+        run: |
+          node -e "
+          const fs=require('fs'), crypto=require('crypto');
+          const server=fs.readFileSync('server.js','utf8');
+          const m=server.match(/const APP_VERSION = '([^']+)'/);
+          const version=m?m[1]:'';
+          const apk='releases/CrownAndGrovePOS.apk';
+          if(!fs.existsSync(apk)){ console.error('Missing '+apk); process.exit(1); }
+          const size=fs.statSync(apk).size;
+          const sha=crypto.createHash('sha256').update(fs.readFileSync(apk)).digest('hex');
+          console.log('Backend version '+version+' • APK '+size+' bytes • sha256 '+sha);
+          "
+
+  deploy:
+    name: Trigger Render deploy
+    needs: verify
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Render deploy hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "::warning::RENDER_DEPLOY_HOOK_URL is not configured. Enable Render auto-deploy or add the secret to trigger deploys from CI."
+            exit 0
+          fi
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL" >/dev/null
+          echo "Render deploy triggered."

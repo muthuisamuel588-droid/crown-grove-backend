@@ -1,0 +1,30 @@
+name: Supabase weekly backup
+
+on:
+  schedule:
+    - cron: '0 3 * * 0' # every Sunday 03:00 UTC
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Dump database
+        env:
+          DATABASE_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::warning::SUPABASE_DB_URL secret is not configured; skipping backup."
+            exit 0
+          fi
+          bash scripts/backup-supabase.sh "$RUNNER_TEMP/backups"
+      - name: Upload backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: supabase-backup-${{ github.run_number }}
+          path: ${{ runner.temp }}/backups/*
+          retention-days: 30
+          if-no-files-found: ignore

@@ -1,0 +1,41 @@
+# Render Blueprint for the Crown & Grove POS backend.
+# Existing service: https://dashboard.render.com/web/srv-dckrkhvlot8c73ccfue0
+# Secrets are marked sync:false and must be set in the Render dashboard.
+services:
+  - type: web
+    name: crown-grove-backend
+    runtime: node
+    plan: free
+    region: frankfurt
+    branch: master
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: AUTH_TOKEN_SECRET
+        sync: false
+      - key: HARDENED_RLS
+        value: "1"
+      - key: AUTH_TOKEN_TTL_MINUTES
+        value: "120"
+      - key: AUTH_REFRESH_DAYS
+        value: "30"
+      - key: APP_LATEST_VERSION
+        value: "1.9.0"
+      - key: APP_MIN_VERSION
+        value: "1.8.0"
+      - key: RESEND_API_KEY
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: ETIMS_API_KEY
+        sync: false

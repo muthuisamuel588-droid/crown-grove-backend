@@ -362,3 +362,35 @@ After Supabase is operational, Phase 3 replaces the demo `server.js` entirely
 with a Firebase / custom Node.js + PostgreSQL deployment, optionally using
 Supabase Edge Functions for the business logic. The app API surface remains
 identical.
+
+---
+
+## Phase 9 — security hardening (v1.9.0)
+
+Apply `20261225_15_security_hardening.sql` in addition to the Phase 6–8
+migrations listed above. It replaces the permissive `pos read all` / `pos insert`
+/ `pos update all` / `pos delete all` / `pos shop config all` policies with
+shop-scoped policies that read the `x-shop-code` request header sent by the app
+(`public.cg_request_shop()`). A request without a matching shop header is denied.
+
+After applying the migration, set `HARDENED_RLS=1` on the backend service so the
+startup bootstrap never recreates the old permissive policies. Server-side
+operations (Owner dashboard, activation, verify-user, reports, crash list)
+continue to use the secret key over `DATABASE_URL`.
+
+### Backup and restore
+
+```bash
+# Backup (custom-format dump + sha256; keeps 14 days locally)
+DATABASE_URL="postgres://postgres:PASSWORD@db.<ref>.supabase.co:5432/postgres" \
+  bash ../scripts/backup-supabase.sh backups
+
+# Restore (destructive; drops/recreates objects)
+CONFIRM_RESTORE=yes DATABASE_URL="postgres://..." \
+  bash ../scripts/restore-supabase.sh backups/crown-grove-supabase-YYYYMMDD-HHMMSS.dump
+```
+
+`pg_dump` / `pg_restore` / `psql` come from `postgresql-client`. The weekly
+`.github/workflows/supabase-backup.yml` workflow runs the same backup script and
+uploads the dump as an artifact for 30 days when the `SUPABASE_DB_URL` secret is
+configured.
