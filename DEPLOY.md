@@ -88,7 +88,7 @@ Local build prerequisites: `javac`, `jar`, `aapt`, `d8` (or `D8_JAR=/path/to/r8.
 - The app downloads `/api/app/download`, verifies SHA-256 and the package/version, then opens Android's installer. Android always asks the user to confirm Install unless the device is Device Owner/MDM or distributed via Play Store.
 - Devices on **1.8.0+** receive 1.9.0 automatically through the in-app update banner.
 - Devices on **1.7.1 or older** have no in-app updater and need **one manual install**: on the device, open a browser to `https://crown-grove-backend.onrender.com/downloads/crownandgrovepos.apk` (or copy `releases/CrownAndGrovePOS.apk` over and open it), then install. From 1.8.0 onward all updates are in-app.
-- The GitHub `Android APK build & publish` workflow can build/sign/publish the APK when Android sources are placed under `android/` or the `ANDROID_REPO`/`ANDROID_REPO_TOKEN` secrets are configured (plus `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`).
+- The GitHub `Android APK build & publish` workflow can build/sign/publish the APK. The Android source lives in the private repo `muthuisamuel588-droid/crown-grove-pos-android`; set repository secrets `ANDROID_REPO=muthuisamuel588-droid/crown-grove-pos-android`, `ANDROID_REPO_TOKEN` (a fine-grained token with read access to it) plus `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`, then run the workflow from the Actions tab.
 
 ## 5. Connect the app
 
