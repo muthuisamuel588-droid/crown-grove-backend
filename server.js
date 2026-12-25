@@ -20,6 +20,9 @@
 
 const http = require('http');
 const url = require('url');
+const nodeFs = require('fs');
+const nodePath = require('path');
+const nodeCrypto = require('crypto');
 
 const PORT = parseInt(process.env.PORT) || 3000;
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
@@ -251,22 +254,80 @@ async function sendEmailCode(email, code) {
 // ---------------- Endpoint handlers ----------------
 function healthRes(res) {
   json(res, 200, {
-    status: 'ok', version: '1.7.1',
+    status: 'ok', version: '1.8.0',
     sync: 'feature-flag-offline-by-default',
     mode: isModeA() ? 'Mode A (database-backed)' : 'Mode B (demo/in-memory)',
     ownerDashboard: ownerDashboardEnabled,
   });
 }
 
-// Latest Android app build — devices compare against their APP_VERSION and
-// show an update notice in Settings when they differ.
-const LATEST_APK = {
-  latest: '1.7.1',
-  minVersion: '1.6.1',
-  notes: 'Shop-scoped sales with admin working-shop switch, scanner upgrades, device binding and 30-day trial.',
-};
-function versionRes(res) {
-  json(res, 200, { ok: true, ...LATEST_APK, serverTime: Date.now() });
+// Latest Android app build. The APK is served by this backend so installed
+// devices can discover, download and install updates without a computer.
+// Override the metadata with env vars when publishing a new release without
+// changing code (APP_LATEST_VERSION, APP_MIN_VERSION, APP_UPDATE_NOTES, APP_APK_SHA256).
+const APP_UPDATE_APK_PATH = nodePath.join(__dirname, 'releases', 'CrownAndGrovePOS.apk');
+let appUpdateCache = { key: '', meta: null };
+function appUpdateMeta() {
+  let stat = null;
+  try { stat = nodeFs.statSync(APP_UPDATE_APK_PATH); } catch (e) { stat = null; }
+  const latest = String(process.env.APP_LATEST_VERSION || '1.8.0').trim();
+  const minVersion = String(process.env.APP_MIN_VERSION || '1.6.1').trim();
+  const notes = String(process.env.APP_UPDATE_NOTES || 'In-app remote updates, shop-scoped staff verification and security fixes.').trim();
+  const cacheKey = [latest, minVersion, notes, stat ? stat.mtimeMs + ':' + stat.size : 'missing', process.env.APP_APK_SHA256 || ''].join('|');
+  if (appUpdateCache.meta && appUpdateCache.key === cacheKey) return appUpdateCache.meta;
+  let sha256 = String(process.env.APP_APK_SHA256 || '').trim().toLowerCase();
+  let size = stat ? stat.size : 0;
+  let publishedAt = stat ? new Date(stat.mtimeMs).toISOString() : '';
+  if (stat && !sha256) {
+    try { sha256 = nodeCrypto.createHash('sha256').update(nodeFs.readFileSync(APP_UPDATE_APK_PATH)).digest('hex'); }
+    catch (e) { sha256 = ''; }
+  }
+  const meta = { latest, minVersion, notes, apkReady: !!(stat && size > 0 && sha256), size, sha256, publishedAt };
+  appUpdateCache = { key: cacheKey, meta };
+  return meta;
+}
+function publicBaseUrl(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  const h = (req && req.headers) || {};
+  const proto = String(h['x-forwarded-proto'] || '').split(',')[0].trim() || 'https';
+  const host = String(h['x-forwarded-host'] || h.host || '').split(',')[0].trim();
+  return host ? proto + '://' + host : '';
+}
+function versionRes(req, res) {
+  const meta = appUpdateMeta();
+  const base = publicBaseUrl(req);
+  const apkUrl = meta.apkReady ? (base ? base + '/api/app/download' : '/api/app/download') : '';
+  json(res, 200, {
+    ok: true,
+    latest: meta.latest,
+    minVersion: meta.minVersion,
+    notes: meta.notes,
+    apkReady: meta.apkReady,
+    apkUrl,
+    sha256: meta.sha256,
+    size: meta.size,
+    publishedAt: meta.publishedAt,
+    serverTime: Date.now(),
+  });
+}
+function appDownloadRes(req, res) {
+  let stat = null;
+  try { stat = nodeFs.statSync(APP_UPDATE_APK_PATH); } catch (e) { stat = null; }
+  if (!stat || !stat.isFile()) return json(res, 404, { error: 'Update APK is not published yet.' });
+  const meta = appUpdateMeta();
+  res.writeHead(200, {
+    'Content-Type': 'application/vnd.android.package-archive',
+    'Content-Disposition': 'attachment; filename="CrownAndGrovePOS-' + meta.latest.replace(/[^A-Za-z0-9._-]/g, '_') + '.apk"',
+    'Content-Length': stat.size,
+    'Cache-Control': 'no-store, max-age=0',
+    'X-Content-Type-Options': 'nosniff',
+    'Access-Control-Allow-Origin': '*',
+  });
+  if ((req.method || 'GET').toUpperCase() === 'HEAD') { res.end(); return; }
+  const stream = nodeFs.createReadStream(APP_UPDATE_APK_PATH);
+  stream.on('error', () => { try { res.destroy(); } catch (e) { /* ignore */ } });
+  stream.pipe(res);
 }
 
 function categoriesRes(res) {
@@ -564,7 +625,7 @@ async function installationPost(req, res) {
          data.trialStart || now, data.trialEnd || (now + 30 * 86400000),
          data.activatedUntil || 0, data.mode || 'trial', data.status || '30-day trial active',
          data.daysRemaining != null ? data.daysRemaining : 30, data.hoursRemaining != null ? data.hoursRemaining : 720,
-         now, effectiveShop, data.appVersion || '1.7.1', String(data.accountRole||'').trim().toLowerCase() || null,
+         now, effectiveShop, data.appVersion || '1.8.0', String(data.accountRole||'').trim().toLowerCase() || null,
          trackedUsername]
       );
       if (effectiveShop && requestedUsername) await recordDeviceUser(deviceId, requestedUsername, effectiveShop);
@@ -1780,7 +1841,8 @@ async function routeAsync(req, res) {
 
   // Phase 3
   if (path === '/api/health') return healthRes(res);
-  if (path === '/api/version') return versionRes(res);
+  if (path === '/api/version') return versionRes(req, res);
+  if ((path === '/api/app/download' || path === '/downloads/crownandgrovepos.apk') && (method === 'GET' || method === 'HEAD')) return appDownloadRes(req, res);
   if (path === '/api/categories') return categoriesRes(res);
   if (path === '/api/login' && method === 'POST') return loginRes(req, res);
   if (path === '/api/installation' && method === 'POST') return installationPost(req, res);
